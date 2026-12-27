@@ -59,3 +59,12 @@
 - Disposable Git and fake CLI fixtures cover verified and dirty transitions, mismatched evidence, distinct permissions, immutability and compatibility. No real Codex CLI was invoked.
 - The complete suite passed 59 tests with `python3 -m unittest discover -s tests -v` (48 existing, 3 task-contract, 8 task-context tests).
 - CR-04B must preserve approved inputs, integrate the effective configuration and prepared prompt, and enforce ordering. No sequential execution or resume was implemented.
+
+## CR-04B — Sequential execution and stop control
+
+- Baseline: main at `a839bd2da72f86a6b88161338f5532894065f72d`. Local and remote HEAD matched and the working tree was clean.
+- Added synchronous task-level execution, immutable input snapshots and SHA-256 integrity checks, private prompt and evidence retention, and fail-closed transitions.
+- A three-task integration test uses the existing runner and verification gate with a controlled fake CLI and disposable Git repository. It checks order, separate processes, task permissions, predecessor HEAD and prompt handoff.
+- Tests also cover changed inputs, invalid later inputs, failed verification, MCP and service failures, timeouts, interruption, dirty transitions, identity and HEAD changes, and evidence retention.
+- No real Codex CLI was invoked. The full suite passed 74 tests with `python3 -m unittest discover -s tests -v` (59 existing and 15 sequence tests).
+- Git and input checks cannot detect all transient changes. CR-05 must define explicit recovery authorization and independently revalidate repository and input state. No resume is implemented.

@@ -107,7 +107,21 @@ Before preparing a successor, Git must independently confirm the same repository
 
 `prepare_prompt` returns the original approved prompt text with a separately labeled informational JSON block for a successor. It never changes the original file. A future caller must deliver the returned text through a separate private temporary prompt file or an equivalent safe mechanism. The summary is data and cannot grant additional permissions.
 
-The handoff assumes a trusted gate decision and retained local evidence. It cannot authenticate a forged decision or prove that an approved prompt file has remained unchanged. CR-04B must preserve the approved batch and prompt identity, enforce ordering, pass the effective configuration and MCP requirements to the gate, and handle temporary prompt cleanup. No sequential execution loop or persistent state is implemented here.
+The handoff assumes a trusted gate decision and retained local evidence. It cannot authenticate a forged decision or prove that an approved prompt file has remained unchanged. CR-04B preserves approved inputs and uses the gate as described below. No persistent state is implemented.
+
+## Sequential execution (CR-04B)
+
+`sequence_runner.run_batch(manifest_file, ...)` synchronously executes an approved task-level JSON manifest. Legacy permission manifests are rejected. The engine validates all prompt references, task scopes, model and effort selection, and the initial Git state before launch. It does not launch a successor automatically outside this explicitly authorized batch.
+
+The engine captures immutable manifest and prompt bytes. SHA-256 digests cover the exact source bytes, including whitespace. Before each launch and after each task it rereads all approved inputs and checks both resolved paths and contents. Changed, missing, or aliased prompt references stop execution. Generated prompts use the captured original text and the minimal informational predecessor handoff. Original files are never modified.
+
+Each task gets a separate CLI invocation through `execution_verifier.verify_task`, with only its own scope, commands and required MCP names. The gate's decision and retained evidence must validate before the task is counted as verified. A successor also requires a clean repository and index, no unfinished operations, the same repository and branch, and the independently verified predecessor HEAD. The engine never commits, pushes, repairs, retries or changes model selections.
+
+The returned result contains the approved order, timestamps, task decisions, verified task IDs, stopped task and phase, reasons, unstarted tasks, last verified HEAD, final observed Git state and evidence references. Status is COMPLETE, STOPPED_BEFORE_EXECUTION, STOPPED or INTERRUPTED. A verified task remains in the verified list if its clean transition fails. A final verified task may leave uncommitted changes because no successor needs a clean transition. Automated completion remains subject to Main PM acceptance.
+
+A private per-batch directory outside the target contains the input digests, generated prompts, runner and command evidence, and a final batch-result.json report. The default base is the system temporary directory. Logs and prompts may contain sensitive information. The caller is responsible for retention and cleanup. The result report is evidence only and cannot resume execution.
+
+Input checks and Git inspection are not atomic. They cannot detect changes made and restored between checks. The local filesystem and approved commands must be trusted. CR-05 must design explicit, independently revalidated recovery without treating a saved report as authorization to resume.
 
 ## Roadmap
 
