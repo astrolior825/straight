@@ -321,17 +321,51 @@ def inspect(path):
     return {"classification": kind, "state": state}
 
 
+_LOCK_SEAL = object()
+
+
+class _RepositoryLock:
+    """Process-local ownership capability, valid only inside repository_lock."""
+    def __init__(self, seal, common_dir, fd):
+        require(seal is _LOCK_SEAL, "Invalid repository lock owner")
+        self._common_dir = Path(common_dir).resolve(strict=True)
+        self._fd = fd
+        self._pid = os.getpid()
+        self._active = True
+
+    def _check(self, common_dir):
+        require(self._active and self._pid == os.getpid(), "Repository lock is no longer owned")
+        path = Path(common_dir).resolve(strict=True)
+        require(path == self._common_dir, "Repository lock belongs to another directory")
+        held, current = os.fstat(self._fd), path.stat()
+        require((held.st_dev, held.st_ino) == (current.st_dev, current.st_ino),
+                "Repository lock directory changed")
+
+    def _release(self):
+        self._active = False
+
+
+def require_repository_lock(lock, common_dir):
+    """Check an existing ownership context without acquiring another lock."""
+    require(type(lock) is _RepositoryLock, "Invalid repository lock owner")
+    lock._check(common_dir)
+
+
 @contextmanager
 def repository_lock(common_dir):
-    """Cooperative flock on the Git common directory, without creating files."""
+    """Yield a process-local ownership capability for a cooperative Git lock."""
     fd = os.open(common_dir, os.O_RDONLY)
+    owner = None
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise StateError("Another Straight execution holds the repository lock") from exc
-        yield
+        owner = _RepositoryLock(_LOCK_SEAL, common_dir, fd)
+        yield owner
     finally:
+        if owner is not None:
+            owner._release()
         os.close(fd)
 
 

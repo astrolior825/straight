@@ -327,11 +327,12 @@ def guarded(kind, reason):
 
 
 def assess_recovery(checkpoint, *, original_manifest):
-    """Assess a checkpoint using an independently supplied approved manifest path.
+    """Assess a checkpoint without consuming authorization or launching tasks."""
+    return _assess_recovery(checkpoint, original_manifest=original_manifest)
 
-    The path must come from the caller's trusted approval record. The historical
-    checkpoint does not bind the original manifest path. No task is launched.
-    """
+
+def _assess_recovery(checkpoint, *, original_manifest, lock=None):
+    """Assess with an owned lock, or acquire one for a read-only assessment."""
     result = {
         "original_execution_id": None, "batch_id": None, "checkpoint_revision": None,
         "checkpoint_sha256": None, "classification": "INVALID_STATE",
@@ -383,13 +384,24 @@ def assess_recovery(checkpoint, *, original_manifest):
             result["observed_git"] = ss.git_record(observed)
         with ExitStack() as stack:
             try:
-                stack.enter_context(ss.repository_lock(current.common_dir))
+                if lock is None:
+                    lock = stack.enter_context(ss.repository_lock(current.common_dir))
+                ss.require_repository_lock(lock, current.common_dir)
             except (OSError, ss.StateError) as exc:
-                raise Block("ACTIVE_EXECUTION", "Repository lock unavailable") from exc
+                raise Block("ACTIVE_EXECUTION", "Repository lock unavailable or not owned") from exc
+            with guarded("INVALID_STATE", "Checkpoint changed during assessment"):
+                need(regular(checkpoint, private=True, classification="INVALID_STATE").read_bytes() == raw,
+                     "INVALID_STATE", "Checkpoint changed during assessment")
+            with guarded("INPUT_MISMATCH", "Approved inputs changed during assessment"):
+                locked_batch, locked_prompts = inputs(state, directory, original_manifest)
+                need(locked_batch == batch and locked_prompts == prompts,
+                     "INPUT_MISMATCH", "Approved inputs changed during assessment")
             with guarded("REPOSITORY_MISMATCH", "Repository changed during assessment"):
+                require_local_git(batch["project_directory"])
                 current = git_verifier.inspect_git(batch["project_directory"])
                 need(not current.errors, "REPOSITORY_MISMATCH", "Git inspection failed under lock")
                 observed = _plain(current)
+                ss.require_repository_lock(lock, current.common_dir)
                 need(repo_identity(observed, state), "REPOSITORY_MISMATCH", "Repository identity changed")
                 result["observed_git"] = ss.git_record(observed)
             previous_head = state["initial_head"]
@@ -482,6 +494,11 @@ AUTH_FIELDS = ("original_execution_id original_checkpoint_revision original_chec
 def validate_resume_authorization(authorization, checkpoint, *, original_manifest):
     """Reassess from disk and validate an explicit authorization. Never consumes it."""
     assessment = assess_recovery(checkpoint, original_manifest=original_manifest)
+    return _check_authorization(authorization, assessment)
+
+
+def _check_authorization(authorization, assessment):
+    """Compare the exact authorization to a freshly validated assessment."""
     need(assessment["classification"] == "ELIGIBLE", "PM_REVIEW_REQUIRED",
          "Recovery assessment does not permit authorization")
     ss.fields(authorization, AUTH_FIELDS)

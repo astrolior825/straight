@@ -245,3 +245,58 @@ holding the execution lock. It must create a new execution ID and checkpoint
 linked to the parent execution ID, revision and digest, preserving historical
 records and evidence. It must never reopen terminal task states or overwrite
 the parent. Execution and authorization consumption remain unimplemented.
+
+## Locked recovery and single-use claims (CR-05B-2A)
+
+`state_store.repository_lock(common_dir)` now yields a process-local
+ownership capability. Existing callers may ignore it. The capability is valid
+only inside the context and in the owning process. `require_repository_lock`
+checks the open descriptor against the resolved Git common directory and its
+device/inode. Recovery also verifies the checkpoint's repository root, Git
+directory identities and origin digest. Worktrees sharing a common directory
+share the cooperative lock. Do not pass the capability to another process or
+close its descriptor. This is an in-process contract for trusted callers.
+
+The public read-only assessment and authorization interfaces remain unchanged.
+The internal `_assess_recovery(..., lock=...)` checks an existing ownership
+capability and does not reacquire the lock. It repeats checkpoint, input,
+repository and historical evidence checks. Without a supplied capability it
+acquires its own lock. Read-only calls never create a claim.
+
+`resume_claim.claim_resume(authorization, checkpoint, original_manifest=...)`
+is a context manager. It checks eligibility and authorization, acquires the
+repository lock, repeats assessment and authorization under the lock, checks
+for an existing claim and revalidates before publication. It yields a
+`ClaimedResume` with the assessment, claim and the same owned lock. The lock
+remains held until context exit. No task is launched and no authorization
+is returned if persistence fails.
+
+The version 1 claim contains a UUID, parent execution ID, checkpoint revision
+and SHA-256, batch and authorized task IDs, recovery HEAD, approved manifest
+digest, canonical authorization SHA-256, repository identity and UTC creation
+time. The authorization digest uses UTF-8 JSON with sorted keys, compact
+separators and ASCII escaping. The eight authorization fields are unchanged.
+
+The canonical claim is `resume-claim.json` beside the validated
+`checkpoint.json`. There is no child-root option. Symlink paths and hard-linked
+parent checkpoints are rejected. A claim consumes the parent execution even
+when a later authorization differs. Claims are never replaced or removed on
+context exit. A private temporary file is flushed and fsynced, then linked
+exclusively to the final name. Directory synchronization is required before
+acknowledgment. An existing claim or leftover staging file blocks further use.
+A failed write or synchronization leaves any created files in place for Main
+PM review. A crash after publication does not release the claim.
+
+This protection assumes a trusted local filesystem and one canonical parent
+archive. A copied archive, restored backup or malicious rewrite of local state
+can defeat namespace-based deduplication. Advisory locks do not constrain
+uncooperative writers. Validation cannot eliminate races with external edits.
+If storage reports an uncertain outcome, stop for Main PM review even if a
+subsequent filesystem inspection finds no record. No reset or override is
+provided.
+
+CR-05B-2B must create a separate linked child checkpoint and execute only
+after obtaining a claim while retaining the same lock. It must preserve the
+parent and handle a crash after claim publication without automatically
+reissuing authorization. Child checkpoint schema and execution remain outside
+CR-05B-2A.

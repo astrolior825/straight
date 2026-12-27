@@ -88,3 +88,12 @@
 - The complete suite passed 123 tests with `python3 -m unittest discover -s tests -v` (89 existing and 34 new). Tests used disposable repositories and fake CLI fixtures. No real Codex CLI was invoked.
 - Historical files are read only. Checksums do not authenticate a fully rewritten local record. CR-05B-2 must repeat critical checks under the execution lock and create a linked child execution.
 - No resume execution was implemented. Publication awaits explicit approval.
+
+## CR-05B-2A — Locked recovery validation and single-use claims
+
+- Baseline: main at `9bcf5ac29a00ad71e6ee19fc074f75ac21ab6b19`. Local and remote HEAD matched before implementation.
+- Added process-local repository lock ownership capabilities and repeated recovery validation under the same lock.
+- Added a versioned, exclusive, durable parent-associated resume claim. Existing claims and unresolved staging files block reuse.
+- The full suite passed 138 tests with `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v` (123 existing and 15 new). Tests used disposable repositories and fake CLI fixtures. No real Codex CLI was invoked.
+- Crash and uncertain persistence outcomes require Main PM review. Copied or maliciously rewritten archives remain outside the deduplication guarantee.
+- No child checkpoint or resumed execution was implemented. Publication requires separate explicit approval.
