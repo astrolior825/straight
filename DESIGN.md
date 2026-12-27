@@ -195,3 +195,53 @@ checkpoint and evidence integrity, approved inputs, repository identity, Git
 state and the predecessor chain before any further execution. It must treat
 RUNNING and UNKNOWN outcomes as unresolved. CR-05A provides no resume, retry,
 automatic recovery or remediation.
+
+## Recovery assessment (CR-05B-1)
+
+`recovery_verifier.assess_recovery(checkpoint, original_manifest=...)` is
+read-only. Supply the canonical original manifest path from an independent
+approval record. CR-05A checkpoints bind archived content but do not bind the
+original manifest path. The retained input index alone cannot establish that
+path. The assessment compares the supplied path, original inputs, archives,
+and checkpoint digests. Paths must be absolute and free of symlinks.
+
+The assessment reports identity, revision and checkpoint digest, verified
+prefix, candidate and remaining tasks, expected HEAD, observed Git state,
+evidence checks, blocking reasons and the authorization requirement. It checks
+the archived decisions, generated prompts, evidence inventory and digests,
+reported results, MCP requirements, command evidence and historical Git
+commits. It rechecks the repository under the cooperative lock without
+launching a task. The lock is released when assessment ends.
+
+Classifications are ELIGIBLE, ALREADY_COMPLETE, PM_REVIEW_REQUIRED,
+UNKNOWN_TASK_OUTCOME, INVALID_STATE, INPUT_MISMATCH, EVIDENCE_MISMATCH,
+REPOSITORY_MISMATCH, ACTIVE_EXECUTION and UNSUPPORTED_RECOVERY. Only ELIGIBLE
+can be considered for explicit authorization. A clean repository and a
+contiguous verified prefix are required. RUNNING and UNKNOWN remain unresolved.
+A stopped attempt is eligible only for a recorded usage-limit, authentication
+or network failure before any turn or tool starts, with a terminated CLI
+process, matching explicit error events and stderr, unchanged clean Git state,
+no result and no verification commands. Other failures require review.
+Partial clones, submodules and Git content filters require manual review.
+
+`validate_resume_authorization(authorization, checkpoint, original_manifest=...)`
+performs a fresh assessment and validates an exact object containing
+`original_execution_id`, `original_checkpoint_revision`,
+`original_checkpoint_sha256`, `batch_id`, `authorized_resume_task_id`,
+`expected_recovery_head`, `approved_manifest_digest` and
+`resume_authorized` set to the Boolean true. It neither consumes authorization
+nor executes anything. Stale or mismatched values and failed assessments are
+rejected.
+
+The assessment trusts the local CLI's event semantics, the recorded process
+exit and the integrity of the local filesystem. Pre-turn failure is deliberately
+narrow because Git cleanliness alone cannot establish absence of side effects.
+Logs and checksums are not cryptographically authenticated against an attacker
+who can rewrite the entire record. Concurrent external edits and filesystem
+races remain possible.
+
+CR-05B-2 must obtain explicit authorization and repeat all critical checks while
+holding the execution lock. It must create a new execution ID and checkpoint
+linked to the parent execution ID, revision and digest, preserving historical
+records and evidence. It must never reopen terminal task states or overwrite
+the parent. Execution and authorization consumption remain unimplemented.

@@ -78,3 +78,13 @@
 - The complete suite passed 89 tests with `python3 -m unittest discover -s tests -v` (74 existing and 15 new). Tests used disposable repositories and fake CLI fixtures. No real Codex CLI was invoked.
 - Whitespace checks passed for tracked and new files. Publication candidates were reviewed for credentials and local runtime data. The credential-bearing URL in the state-store test is synthetic and tests rejection.
 - CR-05B remains unimplemented. Resume requires explicit authorization and independent revalidation of the checkpoint, evidence, inputs and live repository. Publication awaits explicit approval.
+
+## CR-05B-1 — Recovery eligibility and explicit authorization
+
+- Baseline: main at `3579987cf73d237d2a63e357032bae27330040d0`. Local and remote HEAD matched before implementation.
+- Added read-only recovery assessment and a separately validated, checkpoint-bound resume authorization contract.
+- Assessment rechecks archived and original inputs, historical decisions and evidence, the Git commit chain, current repository state and lock availability. An independently retained original manifest path is required because CR-05A did not bind that path in the checkpoint.
+- Supported attempted-task cases are limited to explicit pre-turn usage-limit, authentication or network failures with terminated process evidence and unchanged clean Git state. Other uncertain attempts require review.
+- The complete suite passed 123 tests with `python3 -m unittest discover -s tests -v` (89 existing and 34 new). Tests used disposable repositories and fake CLI fixtures. No real Codex CLI was invoked.
+- Historical files are read only. Checksums do not authenticate a fully rewritten local record. CR-05B-2 must repeat critical checks under the execution lock and create a linked child execution.
+- No resume execution was implemented. Publication awaits explicit approval.
