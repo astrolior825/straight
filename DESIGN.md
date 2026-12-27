@@ -300,3 +300,49 @@ after obtaining a claim while retaining the same lock. It must preserve the
 parent and handle a crash after claim publication without automatically
 reissuing authorization. Child checkpoint schema and execution remain outside
 CR-05B-2A.
+
+## Parent protection and child identity binding (CR-05B-2B-1)
+
+Storage writes use a cooperative exclusive directory lock at the execution
+record root. Claim publication and child binding use the same lock, acquired
+after the repository lock. A claim, binding or unresolved control staging file
+seals the parent against `Store.save`, `Store.evidence` and ordinary
+`atomic_write`, including for an ACTIVE checkpoint. Evidence creation also
+rejects existing files in unclaimed records. Checkpoint V1 and terminal
+immutability remain unchanged. Reserved names are `checkpoint.json`,
+`resume-claim.json`, `child-binding.json` and the prefixes
+`.checkpoint-`, `.resume-claim-` and `.child-binding-`.
+
+`child_binding.bind_child(context, checkpoint)` reserves an internally
+generated child execution UUID in the canonical parent directory. It accepts
+only a live `claim_resume` context, checks its owned repository lock without
+reacquisition, compares its mutable contents against retained snapshots and
+revalidates the durable claim, checkpoint, inputs and evidence. A released,
+fabricated or changed context is rejected. There is no alternate root or
+caller-selected child ID.
+
+The strict version 1 binding contains `schema_version`, `binding_id`,
+`parent_execution_id`, `parent_checkpoint_revision`,
+`parent_checkpoint_sha256`, `resume_claim_id`, `resume_claim_sha256`,
+`authorization_sha256`, `child_execution_id`, `batch_id`,
+`authorized_resume_task_id`, `expected_recovery_head`,
+`approved_manifest_digest`, `repository` and UTC `created_at`.
+The claim digest covers its exact stored bytes. The authorization digest uses
+the existing canonical eight-field authorization contract.
+
+Publication fsyncs a private staging file, links it exclusively to the
+reserved name, fsyncs the directory, removes the staging name and fsyncs the
+directory again. Any failure returns no binding. A surviving staging file or
+published binding blocks another attempt. An attempted publication cannot be
+retried in the same context, and the consumed claim remains after context exit
+or process termination. A crash after publication leaves the reserved ID in
+place. Uncertain persistence or an incomplete child requires Main PM review.
+No automatic reset, replacement or execution is provided.
+
+These guarantees cover cooperating Straight storage interfaces and trusted
+local callers and filesystems. Advisory locks and snapshots do not prevent
+external writes, malicious Python callers, restored backups or copied archives.
+A binding is an identity reservation only. CR-05B-2B-2 must define child
+checkpoint persistence, verify the binding under the retained lock and
+preserve parent evidence before any resumed execution. Recursive lineage
+verification and execution are outside this unit.

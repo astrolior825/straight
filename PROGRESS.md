@@ -97,3 +97,11 @@
 - The full suite passed 138 tests with `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v` (123 existing and 15 new). Tests used disposable repositories and fake CLI fixtures. No real Codex CLI was invoked.
 - Crash and uncertain persistence outcomes require Main PM review. Copied or maliciously rewritten archives remain outside the deduplication guarantee.
 - No child checkpoint or resumed execution was implemented. Publication requires separate explicit approval.
+
+## CR-05B-2B-1 — Parent protection and child identity binding
+
+- Baseline: main at `719914460d047253232c82ae41961e84d330c1a5`. Local and remote HEAD matched before implementation.
+- Protected claimed parent checkpoints and evidence through cooperating storage interfaces. Claim publication and binding share the parent record lock with storage writes.
+- Added exclusive, synchronized child identity reservation under the active repository lock. The durable claim, context snapshots, checkpoint and recovery evidence are revalidated before publication.
+- The complete suite passed 155 tests with `PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0 python3 -m unittest discover -s tests -v` (138 existing and 17 new). Disposable fixtures cover duplicate bindings, mutations, persistence failures and process termination. No real Codex CLI was invoked.
+- Whitespace and publication-candidate sensitive-information checks passed. No child checkpoint or resumed execution was implemented. Uncertain persistence requires Main PM review. Commit and push await separate approval.

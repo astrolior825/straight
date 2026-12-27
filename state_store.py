@@ -256,7 +256,7 @@ def sync_dir(path):
         os.close(fd)
 
 
-def atomic_write(path, data):
+def _atomic_write(path, data):
     path = Path(path)
     fd, name = tempfile.mkstemp(prefix=".checkpoint-", dir=path.parent)
     try:
@@ -269,6 +269,57 @@ def atomic_write(path, data):
     finally:
         if os.path.exists(name):
             os.unlink(name)
+
+
+CONTROL_NAMES = {"checkpoint.json", "resume-claim.json", "child-binding.json"}
+CONTROL_PREFIXES = (".resume-claim-", ".child-binding-")
+RESERVED_PREFIXES = (*CONTROL_PREFIXES, ".checkpoint-")
+
+
+def _record_root(directory):
+    directory = Path(directory).resolve(strict=True)
+    # Use the outer record root even if a nested directory resembles a record.
+    roots = [candidate for candidate in (directory, *directory.parents)
+             if candidate.name.startswith("straight-batch-")
+             or os.path.lexists(candidate / "checkpoint.json")]
+    return roots[-1] if roots else directory
+
+
+@contextmanager
+def parent_record_lock(directory):
+    """Serialize cooperating writes and recovery control publication."""
+    root = _record_root(directory)
+    fd = os.open(root, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise StateError("Parent record is being updated") from exc
+        yield root
+    finally:
+        os.close(fd)
+
+
+def require_unclaimed(root):
+    # Any control artifact, including a dangling link or partial file, seals writes.
+    require(not any(os.path.lexists(root / name) for name in CONTROL_NAMES - {"checkpoint.json"}),
+            "Claimed parent is immutable")
+    require(not any(p.name.startswith(CONTROL_PREFIXES) for p in root.iterdir()),
+            "Unresolved recovery staging record")
+
+
+def _ordinary_name(name):
+    require(Path(name).name == name and name.casefold() not in CONTROL_NAMES
+            and not name.casefold().startswith(RESERVED_PREFIXES), "Reserved recovery control filename")
+
+
+def atomic_write(path, data):
+    """Write ordinary data only when its parent record is not claimed."""
+    path = Path(path)
+    _ordinary_name(path.name)
+    with parent_record_lock(path.parent) as root:
+        require_unclaimed(root)
+        _atomic_write(path, data)
 
 
 def sync_evidence_tree(directory, boundary):
@@ -401,6 +452,12 @@ class Store:
         self.path = self.directory / "checkpoint.json"
 
     def save(self, state):
+        with parent_record_lock(self.directory) as root:
+            require(root == self.directory.resolve(), "Checkpoint must be at the record root")
+            require_unclaimed(root)
+            return self._save(state)
+
+    def _save(self, state):
         updated = deepcopy(state)
         if self.path.exists():
             previous = load(self.path)
@@ -426,11 +483,14 @@ class Store:
             require(updated["revision"] == 1 and updated["status"] == "ACTIVE"
                     and all(t["status"] == "NOT_STARTED" for t in updated["tasks"]), "Invalid initial checkpoint")
         validate(updated)
-        atomic_write(self.path, encode(updated))
+        _atomic_write(self.path, encode(updated))
         return updated
 
     def evidence(self, name, value):
-        require(Path(name).name == name, "Invalid evidence name")
+        _ordinary_name(name)
         path = self.directory / name
-        atomic_write(path, encode(value))
-        return ref(path)
+        with parent_record_lock(self.directory) as root:
+            require_unclaimed(root)
+            require(not os.path.lexists(path), "Evidence already exists")
+            _atomic_write(path, encode(value))
+            return ref(path)
