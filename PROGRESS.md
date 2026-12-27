@@ -50,3 +50,12 @@
 - Disposable Git repositories and a fake CLI cover successful and failed execution, event and result validation, MCP classification, scope mismatches, command failures and timeouts, repository mutations, and unexpected exceptions.
 - No real Codex CLI was invoked. The final full suite passed 48 tests with `python3 -m unittest discover -s tests -v` (34 existing and 14 execution gate tests).
 - Git inspection cannot prove semantic correctness or detect all ignored, transient, or external filesystem changes. CR-04 must enforce ordered execution and verified predecessor handoff.
+
+## CR-04A — Task-level contracts and predecessor handoff
+
+- Baseline: main at `4ad8b6a78fb4b77b50609a84d1aaad1d6c27f1f0`. Local and remote HEAD matched and the working tree was clean.
+- Added explicit task-level scope, verification commands and MCP requirements. Existing single-task contracts remain supported through a narrow adapter.
+- Added clean Git transition checks, minimal verified predecessor handoff and prompt preparation without modifying original prompts.
+- Disposable Git and fake CLI fixtures cover verified and dirty transitions, mismatched evidence, distinct permissions, immutability and compatibility. No real Codex CLI was invoked.
+- The complete suite passed 59 tests with `python3 -m unittest discover -s tests -v` (48 existing, 3 task-contract, 8 task-context tests).
+- CR-04B must preserve approved inputs, integrate the effective configuration and prepared prompt, and enforce ordering. No sequential execution or resume was implemented.

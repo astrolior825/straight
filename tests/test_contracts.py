@@ -3,7 +3,8 @@ import json
 import unittest
 from pathlib import Path
 
-from contracts import ContractError, STATUSES, must_stop, parse_json, validate_batch, validate_result
+from contracts import (ContractError, STATUSES, must_stop, parse_json, validate_batch,
+                       validate_result, validate_task_batch)
 
 
 def batch():
@@ -73,6 +74,55 @@ class BatchTests(unittest.TestCase):
             data["sequential_authorized"] = value
             with self.subTest(value=value), self.assertRaises(ContractError):
                 validate_batch(data)
+
+
+class TaskBatchTests(unittest.TestCase):
+    def task_batch(self):
+        data = batch()
+        scope = data.pop("allowed_scope")
+        commands = data.pop("verification_commands")
+        for task in data["tasks"]:
+            task.update(allowed_scope=scope.copy(), verification_commands=copy.deepcopy(commands), required_mcp=[])
+        data["tasks"][1]["allowed_scope"] = ["docs"]
+        data["tasks"][1]["verification_commands"] = [["python3", "-m", "unittest", "discover"]]
+        data["tasks"][1]["required_mcp"] = ["server_a"]
+        return data
+
+    def test_task_permissions_are_explicit(self):
+        data = self.task_batch()
+        self.assertEqual(validate_task_batch(data), data)
+        self.assertEqual(validate_batch(data), data)
+        self.assertNotEqual(data["tasks"][0]["allowed_scope"], data["tasks"][1]["allowed_scope"])
+        self.assertEqual(data["tasks"][0]["required_mcp"], [])
+
+    def test_missing_and_mixed_permissions_rejected(self):
+        for field in ("task_id", "prompt_file", "allowed_scope", "verification_commands", "required_mcp"):
+            data = self.task_batch()
+            del data["tasks"][0][field]
+            with self.subTest(field=field), self.assertRaises(ContractError):
+                validate_batch(data)
+        data = self.task_batch()
+        data["allowed_scope"] = ["src"]
+        with self.assertRaises(ContractError):
+            validate_batch(data)
+
+    def test_invalid_task_fields(self):
+        cases = [("task_id", " T-01"), ("prompt_file", "../prompt.md"),
+                 ("prompt_file", "prompts//a.md"), ("allowed_scope", []),
+                 ("allowed_scope", ["src/../other"]), ("allowed_scope", [".git"]),
+                 ("allowed_scope", [".straight-runtime"]), ("allowed_scope", ["."]),
+                 ("verification_commands", []), ("verification_commands", ["test"]),
+                 ("verification_commands", [[]]), ("required_mcp", None),
+                 ("required_mcp", ["bad name"]), ("required_mcp", ["a", "a"])]
+        for field, value in cases:
+            data = self.task_batch()
+            data["tasks"][0][field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(ContractError):
+                validate_task_batch(data)
+        data = self.task_batch()
+        data["tasks"][1]["task_id"] = data["tasks"][0]["task_id"]
+        with self.assertRaisesRegex(ContractError, "duplicate"):
+            validate_task_batch(data)
 
 
 class ResultTests(unittest.TestCase):

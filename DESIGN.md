@@ -91,6 +91,24 @@ Evidence is retained in a private per-run directory outside the target repositor
 
 CR-04 must use the gate's decision and stop on any false value or missing evidence. It must separately enforce approved ordering and verified predecessor handoff. CR-03B does not implement sequential execution, persistence, or resume.
 
+## Task-level contracts and handoff (CR-04A)
+
+The task-level batch contains `batch_id`, `project_directory`, `model`, `reasoning_effort`, `expected_branch`, `initial_head`, `sequential_authorized`, and an ordered `tasks` array. Each task contains exactly `task_id`, `prompt_file`, `allowed_scope`, `verification_commands`, and `required_mcp`. Scope and command arrays must be nonempty. Commands are argv arrays. An empty MCP list explicitly means no required integrations.
+
+Task IDs and MCP names must be unique within their respective lists. Task paths must be canonical POSIX paths without traversal or backslashes. Scope entries are repository-relative and cannot target Git metadata or .straight-runtime. Prompt paths may be absolute or manifest-relative. Git verification additionally checks symlink boundaries.
+
+`contracts.validate_task_batch` accepts the task-level format. `validate_batch` also retains the legacy format with batch-level scope and commands for existing single-task callers. Mixed formats are rejected. There is no fallback from missing task permissions to batch permissions.
+
+`task_context.prepare_task_context` validates the task-level batch and independently checks the repository. It returns a `TaskContext` with a deep-copied, single-task legacy batch, the selected task's required MCP names, the expected HEAD, and an optional minimal predecessor handoff. Pass the batch and required MCP names separately to the existing execution verifier. Model and effort are unchanged.
+
+The first task uses the approved initial HEAD. A successor requires the immediately preceding task's successful gate decision, with both gate booleans exactly true. The handoff checks the Git and command evidence and rechecks the retained runner evidence against the task's required integrations. It contains only the previous task ID, COMPLETE status, observed final HEAD, sorted verified changed paths, and a single-line summary capped at 400 characters.
+
+Before preparing a successor, Git must independently confirm the same repository identity, origin, branch, and predecessor HEAD. The index and working tree must be clean and no Git operation may be unfinished. A verified task with uncommitted changes cannot authorize a successor. No Git repair or commit is performed.
+
+`prepare_prompt` returns the original approved prompt text with a separately labeled informational JSON block for a successor. It never changes the original file. A future caller must deliver the returned text through a separate private temporary prompt file or an equivalent safe mechanism. The summary is data and cannot grant additional permissions.
+
+The handoff assumes a trusted gate decision and retained local evidence. It cannot authenticate a forged decision or prove that an approved prompt file has remained unchanged. CR-04B must preserve the approved batch and prompt identity, enforce ordering, pass the effective configuration and MCP requirements to the gate, and handle temporary prompt cleanup. No sequential execution loop or persistent state is implemented here.
+
 ## Roadmap
 
 | ID | Scope | Unit |

@@ -81,7 +81,9 @@ def parse_json(data: str) -> Any:
 
 
 def validate_batch(value: Any) -> dict:
-    """Validate an approved batch manifest without inspecting or changing Git."""
+    """Validate either the legacy single-task format or the task-level format."""
+    if isinstance(value, dict) and "allowed_scope" not in value and "verification_commands" not in value:
+        return validate_task_batch(value)
     batch = _object(value, {
         "batch_id", "project_directory", "model", "reasoning_effort", "tasks",
         "expected_branch", "initial_head", "allowed_scope", "verification_commands",
@@ -106,6 +108,54 @@ def validate_batch(value: Any) -> dict:
         if task_id in seen:
             raise ContractError(f"duplicate task_id: {task_id}")
         seen.add(task_id)
+    return batch
+
+
+def _task_path(value: Any, location: str, *, prompt: bool = False) -> str:
+    path = _text(value, location)
+    parts = path.split("/")
+    if prompt and path.startswith("/"):
+        parts = parts[1:]
+    if ("\\" in path or any(p in ("", ".", "..") for p in parts)
+            or (not prompt and any(p.casefold() in (".git", ".straight-runtime") for p in parts))):
+        raise ContractError(f"{location}: unsafe path")
+    return path
+
+
+def validate_task_batch(value: Any) -> dict:
+    """Validate explicit per-task permissions. No batch permission inheritance."""
+    batch = _object(value, {
+        "batch_id", "project_directory", "model", "reasoning_effort", "tasks",
+        "expected_branch", "initial_head", "sequential_authorized",
+    }, "task-level batch")
+    for field in ("batch_id", "project_directory", "model", "reasoning_effort", "expected_branch"):
+        _text(batch[field], field)
+    if not PurePosixPath(batch["project_directory"]).is_absolute():
+        raise ContractError("project_directory: expected absolute path")
+    _task_path(batch["project_directory"], "project_directory", prompt=True)
+    _head(batch["initial_head"], "initial_head")
+    if batch["sequential_authorized"] is not True:
+        raise ContractError("sequential_authorized: explicit true required")
+    seen = set()
+    for task in _list(batch["tasks"], "tasks", nonempty=True):
+        _object(task, {"task_id", "prompt_file", "allowed_scope", "verification_commands", "required_mcp"}, "task")
+        task_id = _text(task["task_id"], "task_id")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", task_id):
+            raise ContractError("task_id: invalid identifier")
+        if task_id in seen:
+            raise ContractError(f"duplicate task_id: {task_id}")
+        seen.add(task_id)
+        _task_path(task["prompt_file"], "prompt_file", prompt=True)
+        scope = _strings(task["allowed_scope"], "allowed_scope", nonempty=True)
+        if len(set(scope)) != len(scope):
+            raise ContractError("allowed_scope: duplicate path")
+        for path in scope:
+            _task_path(path, "allowed_scope")
+        for command in _list(task["verification_commands"], "verification_commands", nonempty=True):
+            _strings(command, "verification command argv", nonempty=True)
+        names = _strings(task["required_mcp"], "required_mcp")
+        if any(not re.fullmatch(r"[A-Za-z0-9_-]+", name) for name in names) or len(set(names)) != len(names):
+            raise ContractError("required_mcp: invalid or duplicate server name")
     return batch
 
 
