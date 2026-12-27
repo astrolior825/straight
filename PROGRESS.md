@@ -21,3 +21,14 @@
 - `git diff --check` passed. Each untracked publication candidate was also checked with `git diff --no-index --check`.
 - Reviewed all seven publication candidates for credentials, local paths, and runtime data. No sensitive values were found. Verified representative ignore rules using `git check-ignore`.
 - CR-02 remains unimplemented pending Main PM approval.
+
+## CR-02 — Single execution and evidence
+
+- Baseline: main at `9489376043cf5dbd9d57b483ebb0347a1f49ce3a`, clean working tree and expected origin.
+- Added a single-task subprocess interface with explicit model, effort, sandbox, timeout, and local evidence collection.
+- All 19 tests passed with `python3 -m unittest discover -s tests -v`, including fake CLI failure and process-group timeout tests.
+- One real Codex CLI 0.172.0 smoke test ran in a disposable Git repository with read-only sandbox, model `gpt-6-luna`, and effort `medium`. The local catalog contained this combination.
+- The CLI exited 0, accepted the schema, and produced a valid COMPLETE result. The disposable Git working tree was unchanged. The JSONL stream contained a usage event with 22,150 input tokens and 62 output tokens, and no malformed lines.
+- The smoke prompt prohibited modifications and tool calls. The event log contained no tool-call items. Stderr included a startup warning for an existing MCP server and plugin manifest warnings. No MCP tool was required for this smoke test.
+- Smoke evidence was retained in a temporary directory outside the project. No raw logs or prompts were added to Git.
+- Independent implementation verification, Git checks, required test execution and sequential progression remain out of scope. CR-03 is the next task after Main PM approval.

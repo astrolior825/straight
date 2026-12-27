@@ -41,7 +41,25 @@ Statuses are COMPLETE, BLOCKED, FAILED, AMBIGUOUS, PM_REVIEW, APPROVAL_REQUIRED,
 
 A result is a report from Codex. Contract validation cannot establish that its claims are true. The future verifier must independently check CLI exit status, required command evidence, Git changes and scope, and repository state. The must_stop helper defaults to stopping until the caller explicitly supplies independent verification. Missing or malformed results, unexpected changes, failed tests, unverified predecessors, and all other stop conditions must prevent subsequent execution.
 
-The schema uses required properties, closed objects, arrays, primitive types, enums, and nullable fields. Codex CLI acceptance and actual structured output remain unverified until CR-02. Python validation additionally enforces semantic constraints.
+The schema uses required properties, closed objects, arrays, primitive types, enums, and nullable fields. CR-02 verified actual CLI acceptance in one isolated read-only smoke test. Python validation additionally enforces semantic constraints.
+
+## Single-task execution
+
+`runner.run_task` validates a batch and selects exactly one task by ID. It resolves the project directory and reads the prompt from the manifest-relative or absolute path. It does not inspect Git state or execute verification commands. The caller selects read-only or workspace-write sandboxing. No shell, model fallback, retry, or sequential execution is used.
+
+The argument vector is equivalent to
+
+```text
+/opt/homebrew/bin/codex exec --json --output-schema <schema> -o <result> -m <model> -c 'model_reasoning_effort="<effort>"' --sandbox <policy> --cd <project> -
+```
+
+The final dash reads the prompt from stdin. Codex CLI 0.172.0 documents `-c` as a TOML configuration override. The override uses the existing `model_reasoning_effort` setting. The selected model and effort must appear in the local Codex model catalog (`~/.codex/models_cache.json`); missing catalog entries stop execution. The isolated smoke test used the explicit model and effort without changing local configuration. The catalog is a local snapshot and does not guarantee future server availability or expose the server's actual model routing.
+
+The default evidence directory is `<project>/.straight-runtime/task-*/`, excluded by Git. An explicit external evidence root is also supported. Each run retains `events.jsonl`, `stderr.log`, `result.json` when produced, and `evidence.json` with timestamps, elapsed time, exit code, requested settings, redacted argv, usage events and errors. Logs can contain sensitive data and should remain local. The prompt is sent through stdin and is not separately copied into evidence.
+
+Process success and result validity are recorded separately. A valid COMPLETE report remains unverified. The POSIX process group is terminated on timeout or keyboard interruption. Processes that deliberately leave the group cannot be guaranteed to terminate.
+
+CR-03 must independently inspect Git identity, HEAD, changes, allowed scope, and required verification commands. It must also classify execution errors and any required integration failures before any later progression.
 
 ## Roadmap
 

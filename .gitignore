@@ -34,3 +34,6 @@ secrets.*
 *.result.json
 /result.json
 /result-*.json
+
+# Straight execution evidence
+.straight-runtime/
