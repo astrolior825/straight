@@ -486,3 +486,37 @@ authorize a resume, consume a claim or execute a task. CR-05B-2B-3B must
 separately define current eligibility and authorization before any V2 resume
 workflow can be enabled. No production multigeneration initialization is
 provided here.
+
+## Execution record locking and claimed V2 protection (CR-05B-2B-3B-1)
+
+`state_store.resolve_execution_record(directory)` resolves an existing canonical
+directory to the V1 batch root or the nearest V2 record reached through direct
+`children/<execution-uuid>` segments. It validates checkpoint structure,
+execution IDs and parent checkpoint paths. Other directories, including evidence
+directories with record-like names, belong to the enclosing record. Symlinks,
+unsafe aliases and incomplete record boundaries are rejected. Legacy standalone
+V1 stores remain supported by the storage lock helper.
+
+`state_store.parent_record_lock(directory, *, lock=None)` locks the owning
+directory using a nonblocking exclusive filesystem lock. V2 requires an active
+repository lock for the checkpoint's Git common directory. When both are
+needed, acquire the repository lock first, then the exact execution record
+lock. Different records have independent locks. Reacquiring the same record
+fails without waiting. V1 claim and binding publication pass their existing
+repository lock to the same primitive. Legacy V1 `Store` writes and
+`atomic_write` may omit the repository lock and still take the record lock.
+New child initialization locks the exclusively created directory while retaining
+the repository and parent locks.
+
+V2 checkpoint and evidence writes check the current record under its lock.
+Published claims or bindings, including malformed controls and dangling links,
+seal the record even when its checkpoint is ACTIVE. Unresolved staging records
+also block writes. Parent control validation remains in force. Ordinary evidence
+interfaces reject control names and staging prefixes, and V2 evidence publication
+is exclusive. No automatic cleanup or reset is provided.
+
+These locks coordinate cooperating Straight processes on a filesystem supporting
+the existing flock and persistence operations. They do not protect against
+arbitrary filesystem edits or malicious Python callers. Production V2 claims,
+binding issuance, recovery eligibility, grandchildren and resumed execution
+remain deferred.

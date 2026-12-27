@@ -223,7 +223,7 @@ def claim_resume(authorization, checkpoint, *, original_manifest):
         recovery._check_authorization(authorization, assessment)
         require(assessment["checkpoint_sha256"] == preliminary["checkpoint_sha256"],
                 "Checkpoint changed before lock acquisition")
-        with ss.parent_record_lock(directory) as root:
+        with ss.parent_record_lock(directory, lock=lock) as root:
             require(root == directory, "Parent record root changed")
             path = _check_existing(directory, assessment["original_execution_id"])
             # Repeat all checks immediately before publication, including input and evidence digests.

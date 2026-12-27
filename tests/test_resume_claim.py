@@ -229,6 +229,25 @@ class ResumeClaimTests(unittest.TestCase):
 
     def test_concurrent_process_and_persistence_after_exit(self):
         path, auth = self.prepare()
+        lock_code = (
+            "import sys; import state_store as ss; "
+            "ctx=ss.parent_record_lock(sys.argv[1]); ctx.__enter__(); "
+            "print('locked',flush=True); sys.stdin.readline(); ctx.__exit__(None,None,None)"
+        )
+        holder = subprocess.Popen([sys.executable, "-c", lock_code, str(path.parent)],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), "locked")
+            with self.assertRaises(ValueError):
+                with self.claim(path, auth):
+                    pass
+            self.assertFalse((path.parent / "resume-claim.json").exists())
+            holder.communicate("\n", timeout=10)
+            self.assertEqual(holder.returncode, 0)
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+                holder.wait()
         code = (
             "import json,sys,os; import resume_claim as rc; "
             "ctx=rc.claim_resume(json.loads(sys.argv[1]),sys.argv[2],original_manifest=sys.argv[3]); "

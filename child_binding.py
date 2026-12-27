@@ -59,7 +59,7 @@ def bind_child(context, checkpoint):
     """
     try:
         directory, _, _ = rc.validate_active_claim(context, checkpoint)
-        with ss.parent_record_lock(directory) as root:
+        with ss.parent_record_lock(directory, lock=context.lock) as root:
             require(root == directory, "Parent record root changed")
             directory, claim, claim_digest = rc.validate_active_claim(context, checkpoint)
             path = directory / "child-binding.json"

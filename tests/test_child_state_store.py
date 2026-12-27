@@ -2,6 +2,9 @@ from contextlib import contextmanager
 from copy import deepcopy
 import json
 import os
+import subprocess
+import sys
+import uuid
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -320,6 +323,178 @@ class ChildStateTests(unittest.TestCase):
             with self.assertRaises(ss.StateError):
                 child.load(parent)
             self.assertNotEqual(self.assess(path)["classification"], "ELIGIBLE")
+
+    def test_record_resolution_and_distinct_locks(self):
+        with self.ready() as (parent, ctx, bound):
+            path, state = self.initialize(parent, ctx, bound)
+            evidence = path.parent / "prompts" / "children" / str(uuid.uuid4())
+            evidence.mkdir(mode=0o700, parents=True)
+            self.assertEqual(ss.resolve_execution_record(parent.parent), parent.parent)
+            self.assertEqual(ss.resolve_execution_record(evidence), path.parent)
+            self.assertEqual(ss.resolve_execution_record(path.parent), path.parent)
+            with ss.parent_record_lock(parent.parent, lock=ctx.lock) as root:
+                self.assertEqual(root, parent.parent)
+                with ss.parent_record_lock(evidence, lock=ctx.lock) as owner:
+                    self.assertEqual(owner, path.parent)
+                    with self.assertRaises(ss.StateError):
+                        with ss.parent_record_lock(path.parent, lock=ctx.lock):
+                            pass
+            with self.assertRaises(ss.StateError):
+                with ss.parent_record_lock(path.parent, lock=object()):
+                    pass
+            other = self.base / "other-repository"
+            other.mkdir()
+            with ss.repository_lock(other) as wrong:
+                with self.assertRaises(ss.StateError):
+                    with ss.parent_record_lock(path.parent, lock=wrong):
+                        pass
+            lock = ctx.lock
+        with self.assertRaises(ss.StateError):
+            with ss.parent_record_lock(path.parent, lock=lock):
+                pass
+
+    def test_nested_record_resolution_is_structural(self):
+        # Synthetic headers only. No V2 claim or grandchild is issued.
+        with self.ready() as (parent, ctx, bound):
+            path, state = self.initialize(parent, ctx, bound)
+            nested_id = str(uuid.uuid4())
+            nested = path.parent / "children" / nested_id
+            nested.mkdir(mode=0o700, parents=True)
+            nested.parent.chmod(0o700)
+            header = deepcopy(state)
+            header["execution_id"] = nested_id
+            header["lineage"]["parent_execution_id"] = state["execution_id"]
+            header["lineage"]["parent_checkpoint"] = ss.ref(path)
+            checkpoint = nested / "checkpoint.json"
+            checkpoint.write_bytes(ss.encode(header))
+            checkpoint.chmod(0o600)
+            evidence = nested / "straight-verify-fixture" / "children" / "not-an-execution"
+            evidence.mkdir(mode=0o700, parents=True)
+            self.assertEqual(ss.resolve_execution_record(evidence), nested)
+            self.assertEqual(ss.resolve_execution_record(path.parent), path.parent)
+
+    def test_malformed_record_boundaries_and_aliases(self):
+        with self.ready() as (parent, ctx, bound):
+            path, state = self.initialize(parent, ctx, bound)
+            bad = path.parent / "children" / "invalid"
+            bad.mkdir(mode=0o700, parents=True)
+            bad.parent.chmod(0o700)
+            with self.assertRaises(ss.StateError):
+                ss.resolve_execution_record(bad)
+            missing = bad.parent / str(uuid.uuid4())
+            missing.mkdir(mode=0o700)
+            with self.assertRaises(ss.StateError):
+                ss.resolve_execution_record(missing)
+            malformed = missing / "checkpoint.json"
+            malformed.write_bytes(ss.encode({"schema_version": 2, "execution_id": missing.name}))
+            malformed.chmod(0o600)
+            with self.assertRaises(ss.StateError):
+                ss.resolve_execution_record(missing)
+            alias = self.base / "record-alias"
+            alias.symlink_to(path.parent, target_is_directory=True)
+            with self.assertRaises(ss.StateError):
+                ss.resolve_execution_record(alias)
+            with self.assertRaises(ss.StateError):
+                ss.resolve_execution_record(path.parent / ".." / path.parent.name)
+
+    def test_claimed_active_child_and_controls_are_immutable(self):
+        with self.ready() as (parent, ctx, bound):
+            path, state = self.initialize(parent, ctx, bound)
+            store = child.ChildStore(path)
+            store.evidence("historical.json", {"fixture": 1}, lock=ctx.lock)
+            before = path.read_bytes()
+            historical = (path.parent / "historical.json").read_bytes()
+            # Synthetic control records exercise sealing without issuing a V2 claim.
+            for name in ("resume-claim.json", "child-binding.json", ".resume-claim-partial",
+                         ".child-binding-partial", ".child-update-pending", ".child-evidence-partial",
+                         ".child-checkpoint-partial", "RESUME-CLAIM.JSON"):
+                control = path.parent / name
+                control.write_text("{}")
+                try:
+                    with self.subTest(name=name):
+                        with self.assertRaises(ss.StateError):
+                            store.save(state, lock=ctx.lock)
+                        with self.assertRaises(ss.StateError):
+                            store.evidence("new.json", {}, lock=ctx.lock)
+                        with self.assertRaises(ss.StateError):
+                            ss.atomic_write(path.parent / "historical.json", b"changed")
+                        with self.assertRaises(ss.StateError):
+                            ss.Store(path.parent).evidence("new.json", {})
+                finally:
+                    control.unlink()
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual((path.parent / "historical.json").read_bytes(), historical)
+
+    def test_published_synthetic_claim_seals_active_child(self):
+        with self.ready() as (parent, ctx, bound):
+            path, state = self.initialize(parent, ctx, bound)
+            # A valid synthetic claim is written only to the isolated fixture.
+            c = dict(schema_version=1, claim_id=str(uuid.uuid4()), parent_execution_id=state["execution_id"],
+                     parent_checkpoint_revision=state["revision"], parent_checkpoint_sha256=ss.ref(path)["sha256"],
+                     batch_id=state["batch_id"], authorized_resume_task_id=state["task_order"][0],
+                     expected_recovery_head=state["last_verified_head"],
+                     approved_manifest_digest=state["manifest"]["sha256"], repository=state["repository"],
+                     created_at=ss.now())
+            c["authorization_sha256"] = claim.authorization_digest(claim.authorization_from_claim(c))
+            claim.validate_claim(c)
+            control = path.parent / "resume-claim.json"
+            control.write_bytes(ss.encode(c))
+            control.chmod(0o600)
+            with self.assertRaises(ss.StateError):
+                child.ChildStore(path).save(state, lock=ctx.lock)
+            with self.assertRaises(ss.StateError):
+                child.ChildStore(path).evidence("new.json", {}, lock=ctx.lock)
+            b = dict(schema_version=1, binding_id=str(uuid.uuid4()),
+                     parent_execution_id=c["parent_execution_id"],
+                     parent_checkpoint_revision=c["parent_checkpoint_revision"],
+                     parent_checkpoint_sha256=c["parent_checkpoint_sha256"],
+                     resume_claim_id=c["claim_id"], resume_claim_sha256=ss.ref(control)["sha256"],
+                     authorization_sha256=c["authorization_sha256"], child_execution_id=str(uuid.uuid4()),
+                     batch_id=c["batch_id"], authorized_resume_task_id=c["authorized_resume_task_id"],
+                     expected_recovery_head=c["expected_recovery_head"],
+                     approved_manifest_digest=c["approved_manifest_digest"], repository=c["repository"],
+                     created_at=ss.now())
+            binding.validate_binding(b)
+            binding_path = path.parent / "child-binding.json"
+            binding_path.write_bytes(ss.encode(b))
+            binding_path.chmod(0o600)
+            control.unlink()
+            with self.assertRaises(ss.StateError):
+                child.ChildStore(path).save(state, lock=ctx.lock)
+            with self.assertRaises(ss.StateError):
+                child.ChildStore(path).evidence("new.json", {}, lock=ctx.lock)
+
+    def test_record_lock_process_contention(self):
+        with self.ready() as (parent, ctx, bound):
+            path, state = self.initialize(parent, ctx, bound)
+            code = ("import fcntl,os,sys; fd=os.open(sys.argv[1],os.O_RDONLY); "
+                    "fcntl.flock(fd,fcntl.LOCK_EX); print('locked',flush=True); sys.stdin.readline()")
+            proc = subprocess.Popen([sys.executable, "-c", code, str(path.parent)], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual(proc.stdout.readline().strip(), "locked")
+                with self.assertRaises(ss.StateError):
+                    child.ChildStore(path).save(state, lock=ctx.lock)
+                with self.assertRaises(ss.StateError):
+                    child.ChildStore(path).evidence("new.json", {}, lock=ctx.lock)
+                proc.communicate("\n", timeout=10)
+                self.assertEqual(proc.returncode, 0)
+                self.assertEqual(child.ChildStore(path).save(state, lock=ctx.lock)["revision"], 2)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+    def test_v2_issuance_remains_disabled(self):
+        with self.ready() as (parent, ctx, bound):
+            path, state = self.initialize(parent, ctx, bound)
+            with self.assertRaises(ValueError):
+                with self.claim(path, {}):
+                    self.fail("V2 claim must not be issued")
+            with self.assertRaises(ValueError):
+                binding.bind_child(ctx, path)
+            self.assertFalse((path.parent / "resume-claim.json").exists())
+            self.assertFalse((path.parent / "child-binding.json").exists())
 
 
 if __name__ == "__main__":

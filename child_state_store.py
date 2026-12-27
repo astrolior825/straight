@@ -1,8 +1,6 @@
 """Durable V2 child checkpoints. Initialization reserves state only and never executes tasks."""
-from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime
-import fcntl
 import os
 from pathlib import Path
 import tempfile
@@ -122,7 +120,7 @@ def initialize_child(context, parent_checkpoint, binding, *, original_manifest):
     """Create exactly one child checkpoint. Returns its canonical path and initial state."""
     try:
         parent, _, _ = rc.validate_active_claim(context, parent_checkpoint)
-        with ss.parent_record_lock(parent) as root:
+        with ss.parent_record_lock(parent, lock=context.lock) as root:
             ss.require(root == parent, "Parent record root changed")
             parent, claim, bound = cb.validate_durable_binding(context, parent_checkpoint, binding)
             assessment = recovery._assess_recovery(parent_checkpoint, original_manifest=original_manifest,
@@ -187,24 +185,12 @@ def initialize_child(context, parent_checkpoint, binding, *, original_manifest):
             directory.mkdir(mode=0o700)
             rc._sync_directory(children)
             path = directory / "checkpoint.json"
-            rc._publish_exclusive(path, ss.encode(state), staging_prefix=".child-checkpoint-")
+            ss.require_repository_lock(context.lock, state["repository"]["common_dir"])
+            with ss._lock_record_directory(directory):
+                rc._publish_exclusive(path, ss.encode(state), staging_prefix=".child-checkpoint-")
             return path, state
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         raise ss.StateError(f"Child initialization failed or is uncertain; Main PM review required: {exc}") from exc
-
-
-@contextmanager
-def _child_lock(directory):
-    _regular_directory(directory)
-    fd = os.open(directory, os.O_RDONLY)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise ss.StateError("Child record is being updated") from exc
-        yield
-    finally:
-        os.close(fd)
 
 
 def load(path):
@@ -311,7 +297,9 @@ class ChildStore:
     def save(self, state, *, lock):
         validate(state)
         directory = _verify_storage(self.path, state, lock)
-        with _child_lock(directory):
+        with ss.parent_record_lock(directory, lock=lock) as root:
+            ss.require(root == directory, "Child record boundary changed")
+            ss.require_unclaimed(root)
             _verify_storage(self.path, state, lock)
             previous = load(self.path)
             ss.require(previous["status"] == "ACTIVE" and state["revision"] == previous["revision"],
@@ -346,7 +334,9 @@ class ChildStore:
         directory = _verify_storage(self.path, state, lock)
         ss._ordinary_name(name)
         ss.require(not name.casefold().startswith((".child-", "children")), "Reserved child filename")
-        with _child_lock(directory):
+        with ss.parent_record_lock(directory, lock=lock) as root:
+            ss.require(root == directory, "Child record boundary changed")
+            ss.require_unclaimed(root)
             state = load(self.path)
             _verify_storage(self.path, state, lock)
             ss.require(state["status"] == "ACTIVE", "Terminal child checkpoint")

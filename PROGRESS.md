@@ -122,3 +122,13 @@
 - The full suite passed 193 tests with `PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0 python3 -m unittest discover -s tests -v` (176 existing and 17 new).
 - Disposable Git fixtures covered synthetic multigeneration provenance, tampering, unsafe paths, staging records, lock ownership and read-only behavior. No real Codex CLI was invoked.
 - Lineage verification grants no recovery authorization. V2 eligibility, claim consumption and resumed execution remain deferred. Publication awaits explicit approval.
+
+## CR-05B-2B-3B-1 — Execution record locking and claimed V2 protection
+
+- Baseline: main at `cec55b8f57cf1b7fe8fe1db5b76c94c6003ff79b`. Local and remote HEAD matched before implementation.
+- Added canonical record resolution for V1, V2 and nested record boundaries. Evidence directories inherit their enclosing record's lock.
+- Unified storage and existing V1 claim/binding publication on the same nonblocking record lock. Repository ownership is validated before acquiring V2 record locks. Legacy V1 storage operations may omit the repository lock.
+- Claimed V2 records and unresolved recovery or child staging records reject checkpoint and evidence writes. No controls are reset or cleaned up automatically.
+- The final full suite passed 200 tests with `PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0 python3 -m unittest discover -s tests -v` (193 existing and 7 new). The run took 330.014 seconds. Four targeted tests also passed after strengthening synthetic control and process contention assertions.
+- Disposable fixtures covered record resolution, lock ownership and contention, claim/binding protection and preservation of existing bytes. No real Codex CLI or resumed execution was invoked.
+- V2 claim issuance, binding issuance, recovery eligibility and grandchild initialization remain disabled. Commit and push await separate Main PM approval.

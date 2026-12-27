@@ -273,43 +273,159 @@ def _atomic_write(path, data):
 
 CONTROL_NAMES = {"checkpoint.json", "resume-claim.json", "child-binding.json"}
 CONTROL_PREFIXES = (".resume-claim-", ".child-binding-")
-RESERVED_PREFIXES = (*CONTROL_PREFIXES, ".checkpoint-")
+RESERVED_PREFIXES = (*CONTROL_PREFIXES, ".checkpoint-", ".child-")
+
+
+def _canonical_directory(directory):
+    path = Path(directory).absolute()
+    require(".." not in path.parts, "Noncanonical execution path")
+    # macOS system aliases are used by tempfile and legacy V1 callers.
+    for alias, target in ((Path("/var"), Path("/private/var")), (Path("/tmp"), Path("/private/tmp"))):
+        if path.is_relative_to(alias) and alias.resolve() == target:
+            path = target / path.relative_to(alias)
+            break
+    require(path == path.resolve(strict=True) and path.is_dir(), "Symlink or unsafe execution path")
+    return path
+
+
+def _private_record_directory(directory):
+    info = directory.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
+            "Unsafe execution record directory")
+
+
+def _record_header(directory):
+    try:
+        _private_record_directory(directory)
+        path = directory / "checkpoint.json"
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
+                and not info.st_mode & 0o077, "Unsafe execution checkpoint")
+        value = contracts.parse_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError) as exc:
+        raise StateError(f"Invalid execution boundary: {exc}") from exc
+    require(type(value) is dict and type(value.get("schema_version")) is int
+            and value["schema_version"] in (1, 2), "Invalid execution boundary")
+    try:
+        require(type(value.get("execution_id")) is str
+                and str(uuid.UUID(value["execution_id"])) == value["execution_id"], "Invalid execution ID")
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise StateError("Invalid execution ID") from exc
+    try:
+        if value["schema_version"] == 1:
+            validate(value)
+        else:
+            # Import lazily because the V2 store depends on this module.
+            import child_state_store
+            child_state_store.validate(value)
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise StateError(f"Invalid execution checkpoint: {exc}") from exc
+    return value
+
+
+def resolve_execution_record(directory):
+    """Resolve an existing directory to its canonical V1 or V2 execution owner."""
+    directory = _canonical_directory(directory)
+    roots = [p for p in (directory, *directory.parents) if p.name.startswith("straight-batch-")]
+    require(roots, "Missing canonical execution root")
+    root = roots[-1]
+    header = _record_header(root)
+    require(header["schema_version"] == 1, "Invalid V1 execution root")
+    remaining = directory.relative_to(root).parts
+    while remaining and remaining[0] == "children":
+        require(len(remaining) >= 2, "Incomplete child execution boundary")
+        child_id = remaining[1]
+        try:
+            require(str(uuid.UUID(child_id)) == child_id, "Invalid child directory ID")
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise StateError("Invalid child directory ID") from exc
+        parent = root
+        _private_record_directory(root / "children")
+        root = root / "children" / child_id
+        header = _record_header(root)
+        require(header["schema_version"] == 2 and header["execution_id"] == child_id
+                and type(header.get("lineage")) is dict
+                and header["lineage"].get("parent_execution_id") == _record_header(parent)["execution_id"]
+                and type(header["lineage"].get("parent_checkpoint")) is dict
+                and header["lineage"]["parent_checkpoint"].get("path") == str(parent / "checkpoint.json"),
+                "Inconsistent child execution boundary")
+        remaining = remaining[2:]
+    return root
 
 
 def _record_root(directory):
-    directory = Path(directory).resolve(strict=True)
-    # Use the outer record root even if a nested directory resembles a record.
-    roots = [candidate for candidate in (directory, *directory.parents)
-             if candidate.name.startswith("straight-batch-")
-             or os.path.lexists(candidate / "checkpoint.json")]
-    return roots[-1] if roots else directory
+    directory = _canonical_directory(directory)
+    roots = [p for p in (directory, *directory.parents) if p.name.startswith("straight-batch-")]
+    if roots:
+        root = roots[-1]
+        # V1 writes its approved inputs before the initial checkpoint exists.
+        if not os.path.lexists(root / "checkpoint.json"):
+            require("children" not in directory.relative_to(root).parts, "Incomplete child execution")
+            return root
+        return resolve_execution_record(directory)
+    # Legacy standalone V1 Store directories are supported outside batch layouts.
+    candidates = [p for p in (directory, *directory.parents) if os.path.lexists(p / "checkpoint.json")]
+    if candidates:
+        root = candidates[-1]
+        require(_record_header(root)["schema_version"] == 1, "Noncanonical V2 execution")
+        return root
+    return directory
 
 
 @contextmanager
-def parent_record_lock(directory):
-    """Serialize cooperating writes and recovery control publication."""
-    root = _record_root(directory)
+def _lock_record_directory(root):
+    """Low-level lock shared by established records and exclusive new directories."""
     fd = os.open(root, os.O_RDONLY)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise StateError("Parent record is being updated") from exc
+            raise StateError("Execution record is being updated") from exc
         yield root
     finally:
         os.close(fd)
 
 
+@contextmanager
+def parent_record_lock(directory, *, lock=None):
+    """Lock the owning record. V2 requires the matching repository lock first.
+
+    Legacy V1 storage writes may omit the repository capability.
+    """
+    root = _record_root(directory)
+    checkpoint = root / "checkpoint.json"
+    header = _record_header(root) if os.path.lexists(checkpoint) else None
+    if header is not None and (header["schema_version"] == 2 or lock is not None):
+        require_repository_lock(lock, header["repository"]["common_dir"])
+    elif lock is not None:
+        require(False, "Cannot validate lock against an uninitialized record")
+    with _lock_record_directory(root):
+        # Recheck the boundary after acquiring its lock.
+        require(_record_root(directory) == root, "Execution record boundary changed")
+        if header is not None and (header["schema_version"] == 2 or lock is not None):
+            current = _record_header(root)
+            require_repository_lock(lock, current["repository"]["common_dir"])
+        yield root
+
+
 def require_unclaimed(root):
-    # Any control artifact, including a dangling link or partial file, seals writes.
-    require(not any(os.path.lexists(root / name) for name in CONTROL_NAMES - {"checkpoint.json"}),
+    # Presence alone seals the record, including malformed files and dangling links.
+    controls = CONTROL_NAMES - {"checkpoint.json"}
+    require(not any(p.name.casefold() in controls for p in root.iterdir()),
             "Claimed parent is immutable")
-    require(not any(p.name.startswith(CONTROL_PREFIXES) for p in root.iterdir()),
-            "Unresolved recovery staging record")
+    prefixes = (*CONTROL_PREFIXES, ".child-checkpoint-", ".child-update-", ".child-evidence-", ".checkpoint-")
+    require(not any(p.name.casefold().startswith(prefixes) for p in root.iterdir()),
+            "Unresolved execution record staging")
+
+
+def _require_v1_writer(root):
+    checkpoint = root / "checkpoint.json"
+    if os.path.lexists(checkpoint):
+        require(_record_header(root)["schema_version"] == 1, "Use the locked V2 storage interface")
 
 
 def _ordinary_name(name):
-    require(Path(name).name == name and name.casefold() not in CONTROL_NAMES
+    require(Path(name).name == name and name.casefold() not in CONTROL_NAMES | {"children"}
             and not name.casefold().startswith(RESERVED_PREFIXES), "Reserved recovery control filename")
 
 
@@ -318,6 +434,7 @@ def atomic_write(path, data):
     path = Path(path)
     _ordinary_name(path.name)
     with parent_record_lock(path.parent) as root:
+        _require_v1_writer(root)
         require_unclaimed(root)
         _atomic_write(path, data)
 
@@ -454,6 +571,7 @@ class Store:
     def save(self, state):
         with parent_record_lock(self.directory) as root:
             require(root == self.directory.resolve(), "Checkpoint must be at the record root")
+            _require_v1_writer(root)
             require_unclaimed(root)
             return self._save(state)
 
@@ -490,6 +608,7 @@ class Store:
         _ordinary_name(name)
         path = self.directory / name
         with parent_record_lock(self.directory) as root:
+            _require_v1_writer(root)
             require_unclaimed(root)
             require(not os.path.lexists(path), "Evidence already exists")
             _atomic_write(path, encode(value))
