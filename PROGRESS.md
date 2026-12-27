@@ -32,3 +32,12 @@
 - The smoke prompt prohibited modifications and tool calls. The event log contained no tool-call items. Stderr included a startup warning for an existing MCP server and plugin manifest warnings. No MCP tool was required for this smoke test.
 - Smoke evidence was retained in a temporary directory outside the project. No raw logs or prompts were added to Git.
 - Independent implementation verification, Git checks, required test execution and sequential progression remain out of scope. CR-03 is the next task after Main PM approval.
+
+## CR-03A — Independent Git verification
+
+- Baseline: main at `1dcbe1bbada836306c00020ef61e705bf251c3d0`, clean working tree and expected origin.
+- Added read-only Git inspection, pre-execution checks, and post-execution scope checks including commit ancestry and per-commit changes.
+- Disposable Git tests cover dirty and detached states, unfinished operations, staged and unstaged changes, untracked paths, renames, deletions, intermediate unauthorized commits, traversal, symlinks, history rewrites, identity and origin changes, and command failures.
+- The final full suite passed all 34 tests with `python3 -m unittest discover -s tests -v` (12 contract, 7 runner, 15 Git verifier).
+- Git checks cannot establish semantic correctness or detect every transient or ignored filesystem change. No real Codex invocation was made.
+- CR-03B must integrate the pre/post snapshots with process, result, and required verification evidence before deciding progression.

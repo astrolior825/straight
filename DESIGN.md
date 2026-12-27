@@ -61,6 +61,18 @@ Process success and result validity are recorded separately. A valid COMPLETE re
 
 CR-03 must independently inspect Git identity, HEAD, changes, allowed scope, and required verification commands. It must also classify execution errors and any required integration failures before any later progression.
 
+## Independent Git verification (CR-03A)
+
+`git_verifier.inspect_git(directory)` returns a `GitState` snapshot with the resolved root, Git directories and filesystem identity, branch, HEAD, origin URLs and configuration, staged and unstaged changes, untracked paths, operation markers, and inspection errors. Git is invoked without a shell, with NUL-delimited path output and optional locking disabled.
+
+`verify_pre(directory, expected_branch=..., expected_head=..., allowed_scope=[...])` returns `PreVerification` with `ok`, `reasons`, `state`, and the approved scope. It requires the actual root, expected branch and HEAD, a clean index and working tree, and no unfinished operation. Scope entries must be explicit repository-relative paths. Root-wide scope, traversal, symlink components, Git metadata, and .straight-runtime are rejected.
+
+`verify_post(pre)` returns `PostVerification` with `ok`, `reasons`, the new snapshot, commit IDs, and observed changes. It checks repository identity, branch, origin, and operation state. If HEAD moved, it requires ancestry and inspects each new commit against each parent. It checks both rename paths and staged, unstaged, and untracked paths against scope by path component. Changed symlinks and submodules are rejected for manual review.
+
+An `ok` result covers Git scope checks only. Git cannot prove semantic correctness or detect every transient filesystem change. Ignored files and changes made and reverted between snapshots may be invisible. Git metadata and the filesystem can change during inspection, and checks are not a security sandbox. Shallow repositories and hidden index entries are rejected because they can make evidence incomplete.
+
+CR-03B must capture and require a successful pre-check before launching the task, retain that snapshot, and require a successful post-check afterward. It must separately inspect process and result evidence and required verification commands. This module does not set implementation verification or authorize progression.
+
 ## Roadmap
 
 | ID | Scope | Unit |
