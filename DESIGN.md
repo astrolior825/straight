@@ -71,7 +71,25 @@ CR-03 must independently inspect Git identity, HEAD, changes, allowed scope, and
 
 An `ok` result covers Git scope checks only. Git cannot prove semantic correctness or detect every transient filesystem change. Ignored files and changes made and reverted between snapshots may be invisible. Git metadata and the filesystem can change during inspection, and checks are not a security sandbox. Shallow repositories and hidden index entries are rejected because they can make evidence incomplete.
 
-CR-03B must capture and require a successful pre-check before launching the task, retain that snapshot, and require a successful post-check afterward. It must separately inspect process and result evidence and required verification commands. This module does not set implementation verification or authorize progression.
+The execution gate captures a successful pre-check before launching a task and retains that snapshot for the post-check. The Git module itself does not set implementation verification or authorize progression.
+
+## Single-task execution gate (CR-03B)
+
+`execution_verifier.verify_task(batch, task_id, manifest_directory=..., required_mcp=[...])` validates the batch and task, checks Git before launch, runs one task, inspects the saved runner evidence, checks Git afterward, and runs the approved verification commands in order. It rechecks Git and file content after each command. No successor is launched.
+
+The returned dictionary contains pre/post Git evidence, the runner evidence location, the reported result, command results, final Git state, classified warnings and failures, stop reasons, and the two gate booleans. Both booleans start false. They become true only after all checks and `must_stop()` pass. This means the approved automated checks passed. Main PM acceptance and semantic correctness remain separate.
+
+The gate requires a zero exit code, no execution error or interruption, a matching valid COMPLETE result, a complete single-turn JSONL stream, and no failed or ambiguous events. It recognizes the CLI's thread, turn, and item events. Unknown event types and incomplete streams stop the gate. Stderr is retained in the original runner evidence. Recognized informational and non-failure warning lines are nonblocking. Known authentication, usage, network, approval, and integration failures stop execution. Unrecognized failure evidence also stops it.
+
+Required MCP servers are declared explicitly through `required_mcp` for the selected task. A successful completed tool-call event is required for each declared server. A named startup failure for a required server stops the gate. A named failure for a server outside the declaration is recorded as a nonblocking warning. A matching shutdown message is associated with the named startup failure. Unnamed or ambiguous MCP failures stop the gate. No MCP configuration is changed or recovered automatically.
+
+Reported branch and HEAD must exactly match the post-execution snapshot. Reported file paths may have leading `./` components, which are removed. Absolute paths, traversal, backslashes, empty components, and duplicates are rejected. Case is preserved. The reported set must equal the union of observed committed, staged, unstaged, and untracked paths, including both sides of renames. This deliberately includes intermediate commit changes.
+
+Verification commands are PM-approved argv arrays executed without a shell in the verified root. Each has a finite timeout and private stdout/stderr files. The first failure or repository change stops further commands. The gate compares Git snapshots and hashes visible worktree contents and index entries, including already modified files. Ignored untracked files, transient changes reverted before inspection, and changes outside the repository may remain invisible. Inspection is not atomic and commands run with the user's permissions. Only trusted approved commands should be supplied.
+
+Evidence is retained in a private per-run directory outside the target repository, under the system temporary directory by default. An explicit external evidence root can be supplied. The runner's original evidence is preserved alongside command logs. Logs may contain sensitive information and should remain local.
+
+CR-04 must use the gate's decision and stop on any false value or missing evidence. It must separately enforce approved ordering and verified predecessor handoff. CR-03B does not implement sequential execution, persistence, or resume.
 
 ## Roadmap
 

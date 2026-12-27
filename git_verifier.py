@@ -335,3 +335,50 @@ def verify_post(pre: PreVerification) -> PostVerification:
     except (GitError, OSError, RuntimeError) as exc:
         reasons.append(str(exc))
     return PostVerification(state, commits, tuple(changes), tuple(reasons))
+
+
+def worktree_fingerprint(root: Path) -> str:
+    """Hash visible worktree contents and index entries for command side-effect checks.
+
+    Ignored untracked files are intentionally excluded. Submodules and special
+    files cannot be fingerprinted safely and require manual review.
+    """
+    import hashlib
+    import stat
+
+    root = root.resolve(strict=True)
+    index = _git(root, "ls-files", "--stage", "-z")
+    for entry in _records(index):
+        if entry.startswith(b"160000 "):
+            raise GitError("Cannot fingerprint submodules")
+    paths = set(_records(_git(root, "ls-files", "--cached", "--others",
+                              "--exclude-standard", "-z")))
+    paths.update(_records(_git(root, "ls-tree", "-r", "--name-only", "-z", "HEAD")))
+    digest = hashlib.sha256(index)
+    for raw in sorted(paths):
+        name = _path(raw)
+        path = root
+        for part in name.split("/")[:-1]:
+            path = path / part
+            if path.is_symlink():
+                raise GitError(f"Cannot fingerprint symlink ancestor: {name!r}")
+        path = root / name
+        digest.update(len(raw).to_bytes(8, "big") + raw)
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            digest.update(b"missing")
+            continue
+        digest.update(str(stat.S_IFMT(mode) | stat.S_IMODE(mode)).encode() + b"\0")
+        if stat.S_ISLNK(mode):
+            data = os.fsencode(os.readlink(path))
+            digest.update(len(data).to_bytes(8, "big") + data)
+        elif stat.S_ISREG(mode):
+            content = hashlib.sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    content.update(chunk)
+            digest.update(content.digest())
+        else:
+            raise GitError(f"Cannot fingerprint special file or directory: {name!r}")
+    return digest.hexdigest()

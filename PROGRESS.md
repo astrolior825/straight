@@ -41,3 +41,12 @@
 - The final full suite passed all 34 tests with `python3 -m unittest discover -s tests -v` (12 contract, 7 runner, 15 Git verifier).
 - Git checks cannot establish semantic correctness or detect every transient or ignored filesystem change. No real Codex invocation was made.
 - CR-03B must integrate the pre/post snapshots with process, result, and required verification evidence before deciding progression.
+
+## CR-03B — Independent execution gate
+
+- Baseline: main at `40a93e0c0e8a23c74c0dee25ead3dfb1c69f3212`. Local and remote HEAD matched and the working tree was clean.
+- Added single-task execution verification, explicit required MCP declarations, independent command execution, and a fail-closed progression decision.
+- Added a Git worktree and index fingerprint to detect verification-command changes, including changes to already modified files.
+- Disposable Git repositories and a fake CLI cover successful and failed execution, event and result validation, MCP classification, scope mismatches, command failures and timeouts, repository mutations, and unexpected exceptions.
+- No real Codex CLI was invoked. The final full suite passed 48 tests with `python3 -m unittest discover -s tests -v` (34 existing and 14 execution gate tests).
+- Git inspection cannot prove semantic correctness or detect all ignored, transient, or external filesystem changes. CR-04 must enforce ordered execution and verified predecessor handoff.
