@@ -1,0 +1,103 @@
+{
+  "type": "object",
+  "properties": {
+    "task_id": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "AMBIGUOUS",
+        "APPROVAL_REQUIRED",
+        "AUTH_FAILURE",
+        "BLOCKED",
+        "COMPLETE",
+        "FAILED",
+        "INTEGRATION_FAILURE",
+        "NETWORK_FAILURE",
+        "PM_REVIEW",
+        "USAGE_LIMIT"
+      ]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "changed_files": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "verification_results": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "exit_code": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "exit_code",
+          "summary"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "git": {
+      "type": "object",
+      "properties": {
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "head": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "branch",
+        "head"
+      ],
+      "additionalProperties": false
+    },
+    "blockers": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "pm_review_required": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "task_id",
+    "status",
+    "summary",
+    "changed_files",
+    "verification_results",
+    "git",
+    "blockers",
+    "pm_review_required"
+  ],
+  "additionalProperties": false
+}

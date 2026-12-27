@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+
+# Runtime prompts, logs, results and artifacts
+prompts/
+logs/
+results/
+artifacts/
+runs/
+runtime/
+*.jsonl
+*.log
+
+# Local settings and credentials
+.env
+.env.*
+local_settings.*
+settings.local.*
+*.pem
+*.key
+credentials.*
+secrets.*
+.envrc
+.netrc
+.pypirc
+.npmrc
+.codex/
+*.local.*
+*.prompt
+*.prompt.md
+*.result.json
+/result.json
+/result-*.json
