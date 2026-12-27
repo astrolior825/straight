@@ -137,3 +137,61 @@ Input checks and Git inspection are not atomic. They cannot detect changes made 
 | CR-08 | GUI and execution engine integration | L1.5 |
 | CR-09 | Isolated integration verification | Verification |
 | CR-10 | Practical acceptance testing and documentation | Verification |
+
+## Persistent checkpoints (CR-05A)
+
+`sequence_runner.run_batch(..., state_root=...)` stores each execution in a private
+`straight-batch-*` directory under the supplied root. The default is
+`~/.straight/state`. An explicit legacy `evidence_root` is used when
+`state_root` is absent. Choose a durable local directory outside the target
+repository. Existing roots must be owned by the current user and private.
+The system temporary directory is never the default.
+
+`state_store.load(checkpoint_path)` validates and loads a checkpoint.
+`state_store.inspect(checkpoint_path)` returns COMPLETED, STOPPED,
+INTERRUPTED, INCOMPLETE, UNKNOWN_TASK_OUTCOME or INVALID. Neither operation
+launches a process or changes the target. Validation checks the state structure
+and invariants. It does not authenticate evidence or revalidate the live Git
+repository. A RUNNING record is classified as an unknown outcome even if the
+owning process is still alive.
+
+Schema version 1 records the execution UUID, batch and archived input references
+with SHA-256 digests, task order, model and effort, repository identity and
+origin fingerprint, branch, initial and last verified HEAD, last usable Git
+observation, current task, decisions, stop information, UTC timestamps and
+revision. The original input references are recorded in approved-inputs.json.
+The archived manifest and prompts preserve the approved bytes. Generated prompts,
+runner evidence, independent command outputs and complete gate decisions remain
+in the private execution directory. Checkpoints include SHA-256 references to
+the decision and its runner and verification evidence files. Decisions are separate from Codex's result
+contract. Runtime evidence may contain sensitive material and must remain local.
+
+The task lifecycle permits NOT_STARTED → RUNNING and RUNNING → VERIFIED,
+STOPPED, INTERRUPTED or UNKNOWN. Terminal task states cannot be retried.
+VERIFIED requires independent gate evidence and a validated handoff. A verified
+task stays VERIFIED when the next clean transition is blocked. An unexpected
+termination can leave RUNNING on disk; it never implies success. Exceptions
+with uncertain execution are recorded as UNKNOWN when persistence is available.
+
+The engine checkpoints after preflight, before launch, after the independent
+decision, after verification and at batch termination, including blocked
+transitions. Checkpoint failure prevents further launches. If a task already
+ran, the last durable revision may remain RUNNING and the returned result
+reports uncertainty. Writes use private temporary files, file flush and fsync,
+atomic replacement and parent directory fsync where supported. Failed
+replacement leaves the previous checkpoint intact. Corrupt or unsupported
+state is rejected without automatic repair. A directory-sync error after
+replacement can leave durability uncertain.
+
+The engine holds a nonblocking cooperative flock on the Git common directory
+for the batch. This creates no lock file in the target and releases on process
+exit. Worktrees sharing the common directory share the lock. Other tools that
+do not participate can still change the repository. Local filesystem locking,
+trusted local users and storage durability are assumed. The lock does not
+protect against external edits or authenticate checkpoint contents.
+
+CR-05B must obtain explicit resume authorization and independently verify
+checkpoint and evidence integrity, approved inputs, repository identity, Git
+state and the predecessor chain before any further execution. It must treat
+RUNNING and UNKNOWN outcomes as unresolved. CR-05A provides no resume, retry,
+automatic recovery or remediation.

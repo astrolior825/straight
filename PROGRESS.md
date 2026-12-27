@@ -68,3 +68,13 @@
 - Tests also cover changed inputs, invalid later inputs, failed verification, MCP and service failures, timeouts, interruption, dirty transitions, identity and HEAD changes, and evidence retention.
 - No real Codex CLI was invoked. The full suite passed 74 tests with `python3 -m unittest discover -s tests -v` (59 existing and 15 sequence tests).
 - Git and input checks cannot detect all transient changes. CR-05 must define explicit recovery authorization and independently revalidate repository and input state. No resume is implemented.
+
+## CR-05A — Persistent batch state and atomic checkpoints
+
+- Baseline: main at `6697b053715311ca7c7b36a03b37627321843af1`. Local and remote HEAD matched before implementation.
+- Added versioned private JSON checkpoints, explicit task transitions, read-only inspection, atomic replacement and cooperative repository locking.
+- Integrated checkpoints with sequential execution. Archived approved inputs, generated prompts, independent decisions and evidence digests remain outside the target repository.
+- A failed checkpoint blocks additional launches. A running task left by unexpected termination has an unknown outcome. A verified task remains verified when its successor transition is blocked.
+- The complete suite passed 89 tests with `python3 -m unittest discover -s tests -v` (74 existing and 15 new). Tests used disposable repositories and fake CLI fixtures. No real Codex CLI was invoked.
+- Whitespace checks passed for tracked and new files. Publication candidates were reviewed for credentials and local runtime data. The credential-bearing URL in the state-store test is synthetic and tests rejection.
+- CR-05B remains unimplemented. Resume requires explicit authorization and independent revalidation of the checkpoint, evidence, inputs and live repository. Publication awaits explicit approval.

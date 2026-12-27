@@ -6,6 +6,7 @@ implementing recovery or automatically starting any unapproved task.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -20,6 +21,7 @@ import contracts
 import execution_verifier
 import git_verifier
 import runner
+import state_store
 import task_context
 
 
@@ -129,6 +131,7 @@ def _interrupted(decision: dict) -> bool:
 
 
 def run_batch(manifest_file: Path, *, evidence_root: Path | None = None,
+              state_root: Path | None = None,
               timeout_seconds: float = 900, verification_timeout: float = 300,
               executable: str = runner.CODEX, capabilities=None) -> dict:
     """Run an approved task-level manifest synchronously, stopping on uncertainty.
@@ -150,6 +153,27 @@ def run_batch(manifest_file: Path, *, evidence_root: Path | None = None,
     directory = None
     initial = None
     current_id = None
+    stack = ExitStack()
+    store = None
+    saved = None
+    checkpoint_failed = False
+
+    def persist(candidate):
+        nonlocal saved, checkpoint_failed
+        try:
+            saved = store.save(candidate)
+        except (Exception, KeyboardInterrupt):
+            checkpoint_failed = True
+            raise
+
+    def retain(name, value):
+        nonlocal checkpoint_failed
+        try:
+            return store.evidence(name, value)
+        except (Exception, KeyboardInterrupt):
+            checkpoint_failed = True
+            raise
+
     try:
         _, manifest_raw = _read_file(Path(manifest_file))
         manifest = contracts.parse_json(manifest_raw.decode("utf-8"))
@@ -183,6 +207,14 @@ def run_batch(manifest_file: Path, *, evidence_root: Path | None = None,
             reasons.extend(initial.reasons)
             return result
         root = initial.state.root
+        stack.enter_context(state_store.repository_lock(initial.state.common_dir))
+        # Recheck under the lock, including repository identity.
+        locked = git_verifier.verify_pre(root, expected_branch=batch["expected_branch"],
+                                         expected_head=initial.state.head, allowed_scope=first["allowed_scope"])
+        if not locked.ok or not _same_repository(initial.state, locked.state):
+            raise InputError("Repository changed while acquiring execution lock")
+        initial = locked
+        state_store.safe_origin(_state(initial.state))
         for task in batch["tasks"][1:]:
             scope_check = git_verifier.verify_pre(root, expected_branch=batch["expected_branch"],
                                                   expected_head=initial.state.head,
@@ -191,15 +223,32 @@ def run_batch(manifest_file: Path, *, evidence_root: Path | None = None,
                 raise InputError(f"Invalid initial scope for {task['task_id']}: " + "; ".join(scope_check.reasons))
         result["final_git"] = _state(initial.state)
         result["last_verified_head"] = initial.state.head
-        base = (evidence_root or Path(tempfile.gettempdir())).resolve()
+        # evidence_root remains a compatible explicit storage location.
+        base = Path(state_root or evidence_root or state_store.default_root()).resolve()
         if base.is_relative_to(root):
             raise InputError("Execution directory must be outside the target repository")
-        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        state_store.private_dir(base)
         directory = Path(tempfile.mkdtemp(prefix="straight-batch-", dir=base))
+        state_store.sync_dir(base)
         result["execution_directory"] = str(directory)
-        _write_json(directory / "approved-inputs.json", snapshot.digests())
+        store = state_store.Store(directory)
+        inputs = snapshot.digests()
+        inputs["manifest_reference"] = str(snapshot.manifest_resolved)
+        inputs["prompt_references"] = [str(p.resolved) for p in snapshot.prompts]
+        retain("approved-inputs.json", inputs)
+        state_store.atomic_write(directory / "approved-manifest.json", snapshot.manifest_content)
         prompt_dir = directory / "prompts"
         prompt_dir.mkdir(mode=0o700)
+        approved_dir = directory / "approved-prompts"
+        approved_dir.mkdir(mode=0o700)
+        prompt_refs = []
+        for i, prompt in enumerate(snapshot.prompts, 1):
+            copy = approved_dir / f"{i:04d}.md"
+            state_store.atomic_write(copy, prompt.content)
+            prompt_refs.append({"task_id": prompt.task_id, "reference": state_store.ref(copy)})
+        candidate = state_store.new_state(batch, state_store.ref(directory / "approved-manifest.json"),
+                                          prompt_refs, _state(initial.state))
+        persist(candidate)
         previous = None
         for index, task in enumerate(batch["tasks"]):
             current_id = task["task_id"]
@@ -215,12 +264,16 @@ def run_batch(manifest_file: Path, *, evidence_root: Path | None = None,
             prompt = task_context.format_prompt(snapshot.prompts[index].content.decode("utf-8"), context.predecessor)
             prompt_bytes = prompt.encode("utf-8")
             generated = prompt_dir / f"{index + 1:04d}.md"
-            _write_private(generated, prompt_bytes)
+            state_store.atomic_write(generated, prompt_bytes)
             effective = deepcopy(context.batch)
             effective["tasks"][0]["prompt_file"] = str(generated)
             snapshot.check()
             if generated.read_bytes() != prompt_bytes:
                 raise InputError("Generated prompt changed before launch")
+            result["stop_phase"] = "checkpoint"
+            candidate = state_store.transition(saved, current_id, "RUNNING")
+            candidate["tasks"][index]["generated_prompt"] = state_store.ref(generated)
+            persist(candidate)
             result["stop_phase"] = "execution"
             reference = {"task_id": current_id, "generated_prompt": str(generated), "execution": None}
             result["evidence_references"].append(reference)
@@ -237,15 +290,48 @@ def run_batch(manifest_file: Path, *, evidence_root: Path | None = None,
                 started.discard(current_id)
             result["tasks_not_started"] = [t for t in order if t not in started]
             reference["execution"] = decision.get("execution_evidence")
+            result["stop_phase"] = "checkpoint"
+            # Do not persist credential-bearing Git configuration in the decision archive.
+            for git in (decision.get("final_git"),
+                        (decision.get("pre_git") or {}).get("state"),
+                        (decision.get("post_git") or {}).get("state")):
+                if git:
+                    state_store.safe_origin(git)
+            execution = decision.get("execution_evidence")
+            evidence_files = []
+            if execution:
+                evidence_dir = Path(execution["directory"])
+                if execution.get("metadata_file"):
+                    evidence_dir = evidence_dir.parent
+                evidence_files = state_store.sync_evidence_tree(evidence_dir, directory)
+            decision_ref = retain(f"decision-{index + 1:04d}.json", decision)
+            candidate = deepcopy(saved)
+            final_git = decision.get("final_git")
+            final_head = final_git.get("head") if isinstance(final_git, dict) else None
+            candidate["tasks"][index]["decision"] = {
+                "implementation_verified": decision.get("implementation_verified") is True,
+                "can_proceed": decision.get("can_proceed") is True,
+                "stop_reasons": list(decision.get("stop_reasons") or []),
+                "evidence": decision_ref, "evidence_files": evidence_files, "final_head": final_head,
+            }
+            persist(candidate)
             if (decision.get("implementation_verified") is not True or decision.get("can_proceed") is not True
                     or decision.get("stop_reasons") != []):
                 result["status"] = "INTERRUPTED" if _interrupted(decision) else (
                     "STOPPED" if started else "STOPPED_BEFORE_EXECUTION")
                 result["stopped_task_id"] = current_id
                 reasons.extend(decision.get("stop_reasons") or ["Execution gate did not authorize progression"])
+                result["stop_phase"] = "execution"
+                candidate = state_store.transition(saved, current_id,
+                    "INTERRUPTED" if result["status"] == "INTERRUPTED" else "STOPPED")
+                persist(candidate)
                 break
             # Revalidate the complete gate evidence and its task-specific contract.
             handoff = task_context.build_predecessor_handoff(batch, current_id, decision)
+            candidate = state_store.transition(saved, current_id, "VERIFIED")
+            candidate["last_verified_head"] = handoff.final_head
+            candidate["last_git"] = state_store.git_record(decision["final_git"])
+            persist(candidate)
             result["verified_completed_tasks"].append(current_id)
             result["last_verified_head"] = handoff.final_head
             previous = decision
@@ -289,6 +375,37 @@ def run_batch(manifest_file: Path, *, evidence_root: Path | None = None,
                     result["status"] = "STOPPED"
                     result["stop_phase"] = "final_state"
                 reasons.append(f"Final Git inspection failed: {type(exc).__name__}")
+        if saved is not None and saved["status"] == "ACTIVE" and not checkpoint_failed:
+            try:
+                candidate = deepcopy(saved)
+                if result["status"] == "COMPLETE":
+                    candidate["status"] = "COMPLETE"
+                else:
+                    terminal = "INTERRUPTED" if result["status"] == "INTERRUPTED" else "STOPPED"
+                    running = next((t for t in candidate["tasks"] if t["status"] == "RUNNING"), None)
+                    if running:
+                        task_status = "INTERRUPTED" if terminal == "INTERRUPTED" else "UNKNOWN"
+                        candidate = state_store.transition(candidate, running["task_id"], task_status)
+                    candidate["status"] = terminal
+                    candidate["stop_phase"] = result["stop_phase"] or "execution"
+                    candidate["stop_reasons"] = reasons.copy() or ["Execution stopped"]
+                # Keep the last usable observed Git state, even on a blocked transition.
+                if result["final_git"]:
+                    try:
+                        observed = state_store.git_record(result["final_git"])
+                        state_store.validate_git(observed)
+                        candidate["last_git"] = observed
+                    except (ValueError, KeyError, TypeError):
+                        pass
+                persist(candidate)
+            except (Exception, KeyboardInterrupt) as exc:
+                result["status"] = "STOPPED"
+                result["stop_phase"] = "checkpoint"
+                reasons.append(f"Final checkpoint failed: {type(exc).__name__}: {exc}")
+        if checkpoint_failed:
+            result["status"] = "STOPPED"
+            result["stop_phase"] = "checkpoint"
+            reasons.append("Checkpoint persistence failed; task outcome may be uncertain")
         result["completed_at"] = _now()
         if directory is not None:
             try:
@@ -301,4 +418,5 @@ def run_batch(manifest_file: Path, *, evidence_root: Path | None = None,
                     result["status"] = "STOPPED"
                     result["stop_phase"] = "evidence"
                 reasons.append(f"Could not retain batch result: {type(exc).__name__}")
+        stack.close()
     return result

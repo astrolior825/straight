@@ -37,3 +37,7 @@ secrets.*
 
 # Straight execution evidence
 .straight-runtime/
+
+# Persistent execution state and evidence
+.straight-state/
+straight-batch-*/

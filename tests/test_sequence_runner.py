@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import sequence_runner
+import state_store
 
 
 # This executable only operates on the disposable fixture repository.
@@ -313,6 +314,93 @@ class SequenceRunnerTests(unittest.TestCase):
         self.assertStopped(result, ["T-02", "T-03"])
         self.assertEqual(result["status"], "STOPPED")
         self.assertTrue(Path(result["execution_directory"], "batch-result.json").is_file())
+
+    def test_checkpoint_order_and_durable_evidence(self):
+        real_save = state_store.Store.save
+        real_verify = sequence_runner.execution_verifier.verify_task
+        revisions = []
+        def save(store, candidate):
+            saved = real_save(store, candidate)
+            revisions.append(copy.deepcopy(saved))
+            return saved
+        def verify(*args, **kwargs):
+            checkpoint = state_store.load(next((self.base / "evidence").glob("straight-batch-*/checkpoint.json")))
+            task_id = args[1]
+            task = next(t for t in checkpoint["tasks"] if t["task_id"] == task_id)
+            self.assertEqual(task["status"], "RUNNING")
+            self.assertIsNone(task["decision"])
+            self.assertTrue(Path(task["generated_prompt"]["path"]).is_file())
+            return real_verify(*args, **kwargs)
+        with patch.object(state_store.Store, "save", save), patch(
+                "sequence_runner.execution_verifier.verify_task", side_effect=verify):
+            result = self.run_sequence()
+        self.assertEqual(result["status"], "COMPLETE", result["stop_reasons"])
+        path = Path(result["execution_directory"]) / "checkpoint.json"
+        state = state_store.load(path)
+        self.assertEqual(state_store.inspect(path)["classification"], "COMPLETED")
+        self.assertEqual([s["revision"] for s in revisions], list(range(1, len(revisions) + 1)))
+        self.assertTrue(any(t["status"] == "RUNNING" and t["decision"] is not None
+                            for s in revisions for t in s["tasks"]))
+        for task in state["tasks"]:
+            self.assertEqual(task["status"], "VERIFIED")
+            decision = json.loads(Path(task["decision"]["evidence"]["path"]).read_text())
+            self.assertTrue(Path(decision["execution_evidence"]["metadata_file"]).is_file())
+            self.assertTrue(all(Path(c["stdout_file"]).is_file() for c in decision["verification_commands"]))
+        self.assertTrue(Path(state["manifest"]["path"]).is_file())
+        self.assertEqual(self.git("status", "--porcelain").strip(), "")
+
+    def test_checkpoint_failure_prevents_successor(self):
+        real_save = state_store.Store.save
+        def fail(store, candidate):
+            if candidate["tasks"][0]["status"] == "VERIFIED":
+                raise OSError("disk full")
+            return real_save(store, candidate)
+        with patch.object(state_store.Store, "save", fail):
+            result = self.run_sequence()
+        self.assertStopped(result, ["T-02", "T-03"])
+        self.assertEqual(result["stop_phase"], "checkpoint")
+        self.assertEqual([x["task"] for x in self.trace()], ["T-01"])
+        directory = Path(result["execution_directory"])
+        checkpoint = state_store.load(directory / "checkpoint.json")
+        self.assertEqual(checkpoint["tasks"][0]["status"], "RUNNING")
+        self.assertIsNotNone(checkpoint["tasks"][0]["decision"])
+        self.assertEqual(state_store.inspect(directory / "checkpoint.json")["classification"], "UNKNOWN_TASK_OUTCOME")
+        self.assertTrue((directory / "decision-0001.json").is_file())
+
+    def test_initial_checkpoint_failure_never_launches(self):
+        with patch.object(state_store.Store, "save", side_effect=OSError("disk full")):
+            result = self.run_sequence()
+        self.assertStopped(result, ["T-01", "T-02", "T-03"])
+        self.assertEqual(self.trace(), [])
+
+    def test_dirty_transition_and_interrupt_checkpoint(self):
+        self.prompt(1, "dirty")
+        result = self.run_sequence()
+        state = state_store.load(Path(result["execution_directory"]) / "checkpoint.json")
+        self.assertEqual(state["status"], "STOPPED")
+        self.assertEqual(state["stop_phase"], "transition")
+        self.assertEqual(state["tasks"][0]["status"], "VERIFIED")
+        self.assertIsNotNone(state["tasks"][0]["decision"])
+        self.assertEqual(state["tasks"][1]["status"], "NOT_STARTED")
+
+    def test_interrupt_and_unknown_checkpoint(self):
+        for exc, expected in ((KeyboardInterrupt, "INTERRUPTED"), (RuntimeError, "UNKNOWN")):
+            with self.subTest(exc=exc):
+                with patch("sequence_runner.execution_verifier.verify_task", side_effect=exc):
+                    result = self.run_sequence()
+                state = state_store.load(Path(result["execution_directory"]) / "checkpoint.json")
+                self.assertEqual(state["tasks"][0]["status"], expected)
+                self.assertEqual(state["tasks"][1]["status"], "NOT_STARTED")
+                self.assertEqual(state_store.inspect(Path(result["execution_directory"]) / "checkpoint.json")
+                                 ["classification"], "INTERRUPTED" if expected == "INTERRUPTED" else "UNKNOWN_TASK_OUTCOME")
+
+    def test_concurrent_batch_rejected_without_target_pollution(self):
+        with state_store.repository_lock(self.root / ".git"):
+            result = self.run_sequence(state_root=self.base / "other-state")
+        self.assertStopped(result, ["T-01", "T-02", "T-03"])
+        self.assertIn("repository lock", " ".join(result["stop_reasons"]))
+        self.assertEqual(self.trace(), [])
+        self.assertEqual(self.git("status", "--porcelain").strip(), "")
 
 
 if __name__ == "__main__":
