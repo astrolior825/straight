@@ -147,6 +147,7 @@ def _snapshot(value):
 # Identity, snapshots and lifetime are held separately from the mutable public wrapper.
 _active_claims = {}
 _binding_attempts = set()
+_child_initialization_attempts = set()
 
 
 @dataclass(frozen=True)
@@ -197,6 +198,12 @@ def _begin_binding_attempt(context):
     require(id(context) in _active_claims and id(context) not in _binding_attempts,
             "Binding already attempted or claim inactive")
     _binding_attempts.add(id(context))
+
+
+def _begin_child_initialization(context):
+    require(id(context) in _active_claims and id(context) not in _child_initialization_attempts,
+            "Child initialization already attempted or claim inactive")
+    _child_initialization_attempts.add(id(context))
 
 
 @contextmanager
@@ -250,3 +257,4 @@ def claim_resume(authorization, checkpoint, *, original_manifest):
         finally:
             _active_claims.pop(id(context), None)
             _binding_attempts.discard(id(context))
+            _child_initialization_attempts.discard(id(context))

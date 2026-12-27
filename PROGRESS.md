@@ -105,3 +105,12 @@
 - Added exclusive, synchronized child identity reservation under the active repository lock. The durable claim, context snapshots, checkpoint and recovery evidence are revalidated before publication.
 - The complete suite passed 155 tests with `PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0 python3 -m unittest discover -s tests -v` (138 existing and 17 new). Disposable fixtures cover duplicate bindings, mutations, persistence failures and process termination. No real Codex CLI was invoked.
 - Whitespace and publication-candidate sensitive-information checks passed. No child checkpoint or resumed execution was implemented. Uncertain persistence requires Main PM review. Commit and push await separate approval.
+
+## CR-05B-2B-2 — Child checkpoint V2 and durable storage
+
+- Baseline: main at `dc4532a805600c34145dda35c1e81a46b47dd056`. Local and remote HEAD matched before implementation.
+- Added a separate V2 checkpoint contract and exclusive child initialization using the existing durable binding and active repository lock.
+- Preserved original inputs, initial HEAD, verified parent evidence and the resume frontier. Child updates enforce immutable lineage, ordered transitions and monotonic revisions.
+- The complete suite passed 176 tests with `PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0 python3 -m unittest discover -s tests -v` (155 existing and 21 new).
+- Disposable fixtures covered initialization, mutation and lock rejection, duplicate directories, persistence failures and V1 separation. No real Codex CLI was invoked.
+- V2 recovery assessment, recursive lineage verification and resumed execution remain deferred. Commit and push require separate approval.

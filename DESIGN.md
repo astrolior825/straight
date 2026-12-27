@@ -346,3 +346,96 @@ A binding is an identity reservation only. CR-05B-2B-2 must define child
 checkpoint persistence, verify the binding under the retained lock and
 preserve parent evidence before any resumed execution. Recursive lineage
 verification and execution are outside this unit.
+
+## Child checkpoint V2 (CR-05B-2B-2)
+
+`child_state_store.initialize_child(context, parent_checkpoint, binding,
+original_manifest=...)` returns the canonical checkpoint path and initial
+state. It requires the live claim context and its existing repository lock.
+It checks the durable claim and binding, repeats V1 recovery assessment with
+the independently retained original manifest, and verifies the inherited
+prefix before creating anything. It consumes no additional authorization and
+does not create a binding or launch a task.
+
+The only layout is
+`<parent execution directory>/children/<reserved child execution UUID>/checkpoint.json`.
+The UUID comes from `child-binding.json`. The child directory is created
+exclusively with mode 0700 and the checkpoint with mode 0600. Symlinks,
+noncanonical paths and existing or incomplete child directories are rejected.
+The parent checkpoint, claim, binding and historical evidence remain in place.
+
+### V2 fields
+
+The exact top-level fields are `schema_version` (integer 2), `execution_id`,
+`batch_id`, `manifest`, `original_manifest`, `prompts`,
+`original_prompts`, `task_order`, `model`, `reasoning_effort`,
+`repository`, `expected_branch`, `lineage`, `initial_head`, `resume_head`,
+`last_verified_head`, `last_git`, `current_task_id`, `tasks`, `status`,
+`stop_phase`, `stop_reasons`, `created_at`, `updated_at` and `revision`.
+References contain an absolute canonical `path` and a SHA-256 `sha256`.
+Manifest and prompt archive references retain the V1 values. The original
+references point to the independently retained approved inputs. Each prompt
+entry contains `task_id` and `reference`. Repository identity and the Git
+record use the V1 structures.
+
+Lineage contains `parent_execution_id`, `parent_checkpoint`,
+`parent_revision`, `resume_claim`, `resume_claim_id`, `child_binding`,
+`child_binding_id`, `authorized_resume_task_id` and `authorization_sha256`.
+The child execution ID must match the durable binding. The references bind
+the exact parent checkpoint, claim and binding bytes. The original initial
+HEAD remains `initial_head`. The verified parent frontier is `resume_head`
+and initially also `last_verified_head`. The initial Git record is the
+validated clean recovery state.
+
+Each task contains `task_id`, `status`, `generated_prompt`, `decision` and
+`inheritance`. The last field is null for newly executed tasks. An inherited
+task retains its original prompt and decision references. Its inheritance
+contains `source_execution_id`, `source_checkpoint`, `source_task_id`,
+`verified_decision` and `verified_final_head`. These identify the execution
+that actually produced the evidence. No historical evidence is copied into
+the child as newly produced evidence. The source fields can represent the
+actual evidence origin in future lineage work.
+
+The contiguous inherited prefix is followed by the authorized resume task.
+The remaining tasks begin as NOT_STARTED. The prefix may be empty.
+INHERITED is distinct from VERIFIED and cannot transition to RUNNING.
+The current task follows the V1 last-touched convention, including inherited
+tasks. Newly executed task transitions follow NOT_STARTED to RUNNING and
+RUNNING to VERIFIED, STOPPED, INTERRUPTED or UNKNOWN. Terminal task records,
+inherited records and recorded references are immutable.
+
+### Storage and failure handling
+
+`child_state_store.validate` checks the exact V2 schema and uses the V1
+structural invariants on a projection of inherited tasks. `load` reads V2
+only. `transition` prepares a task transition in memory.
+`ChildStore(path).save(state, lock=...)` requires the active repository
+ownership capability, checks canonical storage and parent controls, rejects
+stale revisions and persists one transition at a time. Successful saves
+increment the revision. Terminal batches cannot be saved.
+`ChildStore.evidence(name, value, lock=...)` creates new evidence exclusively.
+
+Initialization fsyncs directory metadata and publishes the synced checkpoint
+with an exclusive link. Updates use a durable pending marker, a synced
+temporary checkpoint, atomic replacement and directory synchronization.
+Incomplete staging records or a pending update block subsequent writes.
+Failures retain any partial child directory and parent controls for Main PM
+review. An initialization attempt cannot be repeated in the same context.
+No automatic deletion, reset or recovery is provided.
+
+These contracts assume trusted local callers, cooperating locks and a
+trusted filesystem. External rewrites, copied archives and restored backups
+are outside the guarantee. A checkpoint establishes durable state only.
+V1 interfaces and the sequence engine remain unchanged. V2 recovery assessment,
+recursive lineage verification and resumed task execution are deferred to
+CR-05B-2B-3 or later work.
+
+The nested Git record contains `root`, `git_dir`, `common_dir`, `identity`,
+`origin_digest`, `branch`, `head`, `detached`, `operations`, `staged`,
+`unstaged`, `untracked` and `errors`. A task decision uses the V1 fields
+`implementation_verified`, `can_proceed`, `stop_reasons`, `evidence`,
+`evidence_files` and `final_head`. Evidence references use the same
+path and digest structure as other references. A null decision is permitted
+for unfinished tasks under the V1 structural rules. V2 storage validates
+record structure and lineage. Independent verification of new task results
+remains the responsibility of the future execution integration.

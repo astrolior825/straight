@@ -84,3 +84,29 @@ def bind_child(context, checkpoint):
         raise
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         raise BindingError(f"Child binding unavailable or uncertain: {exc}") from exc
+
+
+def validate_durable_binding(context, checkpoint, binding):
+    """Check a supplied reservation against its canonical durable record and claim."""
+    try:
+        directory, claim, _ = rc.validate_active_claim(context, checkpoint)
+        path = directory / "child-binding.json"
+        require(not any(directory.glob(".child-binding-*")), "Unresolved binding staging record")
+        rc.recovery.regular(path, within=directory, private=True)
+        raw = path.read_bytes()
+        stored = validate_binding(rc.contracts.parse_json(raw.decode("utf-8")))
+        validate_binding(binding)
+        require(raw == ss.encode(stored) and rc._snapshot(stored) == rc._snapshot(binding),
+                "Binding differs from durable record")
+        for key in ("parent_execution_id", "parent_checkpoint_revision", "parent_checkpoint_sha256",
+                    "authorization_sha256", "batch_id", "authorized_resume_task_id",
+                    "expected_recovery_head", "approved_manifest_digest", "repository"):
+            require(stored[key] == claim[key], "Binding and claim disagree")
+        require(stored["resume_claim_id"] == claim["claim_id"] and
+                stored["resume_claim_sha256"] == ss.digest((directory / "resume-claim.json").read_bytes()),
+                "Binding claim digest mismatch")
+        return directory, claim, stored
+    except BindingError:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise BindingError(f"Invalid durable binding: {exc}") from exc
