@@ -439,3 +439,50 @@ path and digest structure as other references. A null decision is permitted
 for unfinished tasks under the V1 structural rules. V2 storage validates
 record structure and lineage. Independent verification of new task results
 remains the responsibility of the future execution integration.
+
+## Read-only recursive lineage verification (CR-05B-2B-3A)
+
+`lineage_verifier.verify_lineage(checkpoint, original_manifest=..., lock=None)`
+checks a canonical V2 checkpoint back to its V1 root. The caller supplies the
+independently retained original manifest. The root's approved-input inventory
+and original prompt paths must agree with the archived input references and
+bytes. All generations retain the same batch, task order, initial HEAD,
+model, effort, branch and repository identity.
+
+The canonical layout is `<straight-batch-root>/checkpoint.json` followed by
+zero or more `children/<execution-uuid>/checkpoint.json` segments. Each parent
+directory holds the claim and binding for its child. Their IDs, exact byte
+digests, authorization digest, task, repository and recovery HEAD must agree
+with the child and parent records. Paths must be canonical and free of
+symlinks. Unresolved control staging files block verification.
+
+An inherited task resolves to the actual ancestor that recorded VERIFIED.
+Its checkpoint, task, generated prompt, decision, inventory and final HEAD
+must match that source and the immediate parent's completed prefix. A
+newly verified task is checked in its own execution directory. The verifier
+rechecks archived execution events, results, required MCP evidence, recorded
+verification command outcomes and file hashes. It checks Git commit ancestry,
+approved scope and prompt handoff in task order without rerunning commands.
+Each child resumes at its parent's verified HEAD. The current repository must
+retain the recorded identity and Git objects, while its HEAD may have advanced.
+
+An existing repository lock is checked without reacquisition. Otherwise the
+verifier acquires one lock for the traversal. Traversal is limited to
+32 checkpoints including the V1 root. Cycles, repeated IDs, invalid paths,
+missing records, mismatched inputs, evidence, HEADs or controls block the
+entire result. Failure returns BLOCKED with a classification and reason and
+no verified prefix. Success returns VERIFIED with root and current IDs,
+ordered ancestry, evidence sources, completed prefix and last verified HEAD.
+Classifications include INVALID_STATE, INVALID_PATH, CYCLE,
+REPEATED_IDENTITY, LIMIT_EXCEEDED, UNRESOLVED_STAGING, LOCK_UNAVAILABLE,
+LINEAGE_MISMATCH, INPUT_MISMATCH, EVIDENCE_MISMATCH, HEAD_MISMATCH and
+REPOSITORY_MISMATCH. Existing read-only evidence helpers can also report their
+own blocking classifications.
+
+This verifies recorded history under the trusted local filesystem and Git
+object assumptions. Hashes do not authenticate a completely rewritten
+archive. A verified lineage does not establish present recovery eligibility,
+authorize a resume, consume a claim or execute a task. CR-05B-2B-3B must
+separately define current eligibility and authorization before any V2 resume
+workflow can be enabled. No production multigeneration initialization is
+provided here.

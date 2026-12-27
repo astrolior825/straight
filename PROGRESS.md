@@ -114,3 +114,11 @@
 - The complete suite passed 176 tests with `PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0 python3 -m unittest discover -s tests -v` (155 existing and 21 new).
 - Disposable fixtures covered initialization, mutation and lock rejection, duplicate directories, persistence failures and V1 separation. No real Codex CLI was invoked.
 - V2 recovery assessment, recursive lineage verification and resumed execution remain deferred. Commit and push require separate approval.
+
+## CR-05B-2B-3A — Read-only recursive lineage verification
+
+- Baseline: main at `40d9fd619843f070980cead9d10b7ab6ab2c66a8`. Local and remote HEAD matched before implementation.
+- Added read-only V2 ancestry, original approval, claim and binding, inherited evidence and historical HEAD verification. The traversal is limited to 32 checkpoints.
+- The full suite passed 193 tests with `PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0 python3 -m unittest discover -s tests -v` (176 existing and 17 new).
+- Disposable Git fixtures covered synthetic multigeneration provenance, tampering, unsafe paths, staging records, lock ownership and read-only behavior. No real Codex CLI was invoked.
+- Lineage verification grants no recovery authorization. V2 eligibility, claim consumption and resumed execution remain deferred. Publication awaits explicit approval.
