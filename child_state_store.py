@@ -102,6 +102,95 @@ def validate(state):
     return state
 
 
+def validate_revision(state):
+    """Validate the exact revision implied by the V2 persistence contract.
+
+    This checks transition shape and count, not the authenticity of evidence.
+    Legacy checkpoints are never rewritten by this function.
+    """
+    validate(state)
+    local = [t for t in state["tasks"] if t["status"] != "INHERITED"]
+    completed = 0
+    while completed < len(local) and local[completed]["status"] == "VERIFIED":
+        completed += 1
+    frontier = local[completed] if completed < len(local) else None
+    status = frontier["status"] if frontier else None
+    decision = frontier["decision"] if frontier else None
+    batch = state["status"]
+    base = 1 + 3 * completed
+    if status in (None, "NOT_STARTED"):
+        ss.require(batch in {"ACTIVE", "COMPLETE", "STOPPED", "INTERRUPTED"}
+                   and (batch != "COMPLETE" or status is None), "Invalid batch frontier")
+        expected = base + int(batch != "ACTIVE")
+    elif status == "RUNNING":
+        ss.require(batch == "ACTIVE", "Running task requires active batch")
+        expected = base + 1 + int(decision is not None)
+    else:
+        ss.require(status in {"STOPPED", "INTERRUPTED", "UNKNOWN"}
+                   and (decision is None or not decision["can_proceed"]), "Invalid stopped frontier")
+        terminal = "INTERRUPTED" if status == "INTERRUPTED" else "STOPPED"
+        ss.require(batch in {"ACTIVE", terminal}, "Task and batch termination disagree")
+        expected = base + 2 + int(decision is not None) + int(batch != "ACTIVE")
+    ss.require(state["revision"] == expected, "Inconsistent V2 checkpoint revision")
+    return expected
+
+
+def _durable_reference(reference, directory):
+    try:
+        ss.validate_ref(reference)
+        path = recovery.checked_ref(reference, directory)
+        ss.require(ss.resolve_execution_record(path.parent) == directory, "Evidence belongs to another execution")
+        ss.require(path.name.casefold() not in ss.CONTROL_NAMES and
+                   not path.name.casefold().startswith((".child-", *ss.RESERVED_PREFIXES)),
+                   "Control file cannot be task evidence")
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise ss.StateError(f"Invalid durable task evidence: {exc}") from exc
+
+
+def _check_persistence_event(previous, state, directory):
+    """Accept one durable event and only its explicitly permitted field changes."""
+    expected = deepcopy(previous)
+    if state["status"] != previous["status"]:
+        ss.require(previous["status"] == "ACTIVE", "Terminal checkpoint")
+        expected["status"] = state["status"]
+        if state["status"] in {"STOPPED", "INTERRUPTED"}:
+            for key in ("stop_phase", "stop_reasons", "last_git"):
+                expected[key] = state[key]
+        else:
+            ss.require(state["status"] == "COMPLETE", "Invalid batch transition")
+        validate_candidate = dict(state, revision=previous["revision"] + 1)
+        validate_revision(validate_candidate)
+    else:
+        changed = [i for i, (old, new) in enumerate(zip(previous["tasks"], state["tasks"])) if old != new]
+        ss.require(len(changed) == 1, "Save must contain exactly one persistence event")
+        index = changed[0]
+        old, new = previous["tasks"][index], state["tasks"][index]
+        target = expected["tasks"][index]
+        if old["status"] == "NOT_STARTED" and new["status"] == "RUNNING":
+            _durable_reference(new["generated_prompt"], directory)
+            target.update(status="RUNNING", generated_prompt=new["generated_prompt"])
+            expected["current_task_id"] = old["task_id"]
+        elif old["status"] == new["status"] == "RUNNING":
+            ss.require(old["decision"] is None and new["decision"] is not None, "Decision already recorded")
+            _durable_reference(new["decision"]["evidence"], directory)
+            for reference in new["decision"]["evidence_files"]:
+                _durable_reference(reference, directory)
+            target["decision"] = new["decision"]
+        elif old["status"] == "RUNNING" and new["status"] == "VERIFIED":
+            ss.require(old["decision"] is not None and old["decision"]["implementation_verified"]
+                       and old["decision"]["can_proceed"], "Persist a successful decision before verification")
+            target["status"] = "VERIFIED"
+            expected["last_verified_head"] = state["last_verified_head"]
+            expected["last_git"] = state["last_git"]
+        elif old["status"] == "RUNNING" and new["status"] in {"STOPPED", "INTERRUPTED", "UNKNOWN"}:
+            ss.require(old["decision"] is None or not old["decision"]["can_proceed"],
+                       "Successful decision cannot be stopped")
+            target["status"] = new["status"]
+        else:
+            raise ss.StateError("Unsupported task persistence event")
+    ss.require(state == expected, "Unauthorized fields or combined persistence events")
+
+
 def _directory(parent, child_id):
     ss.require(_uuid(child_id), "Invalid child identity")
     return parent / "children" / child_id
@@ -172,7 +261,7 @@ def initialize_child(context, parent_checkpoint, binding, *, original_manifest):
                          last_verified_head=claim["expected_recovery_head"], last_git=assessment["observed_git"],
                          current_task_id=prefix[-1] if prefix else None, tasks=tasks, status="ACTIVE",
                          stop_phase=None, stop_reasons=[], created_at=stamp, updated_at=stamp, revision=1)
-            validate(state)
+            validate_revision(state)
             rc._begin_child_initialization(context)
             children = parent / "children"
             try:
@@ -302,30 +391,14 @@ class ChildStore:
             ss.require_unclaimed(root)
             _verify_storage(self.path, state, lock)
             previous = load(self.path)
+            validate_revision(previous)
             ss.require(previous["status"] == "ACTIVE" and state["revision"] == previous["revision"],
                        "Terminal or stale child checkpoint")
-            mutable = {"tasks", "status", "stop_phase", "stop_reasons", "last_verified_head", "last_git",
-                       "current_task_id", "revision", "updated_at"}
-            ss.require(all(state[k] == previous[k] for k in state if k not in mutable), "Immutable child field changed")
-            changes = [(old, new) for old, new in zip(previous["tasks"], state["tasks"])
-                       if old["status"] != new["status"]]
-            ss.require(len(changes) <= 1, "Persist each task transition separately")
-            for index, (old, new) in enumerate(zip(previous["tasks"], state["tasks"])):
-                if old["status"] == "NOT_STARTED" and new["status"] == "RUNNING":
-                    ss.require(all(t["status"] in {"INHERITED", "VERIFIED"} for t in previous["tasks"][:index]),
-                               "Predecessor was not previously verified")
-                ss.require(old["task_id"] == new["task_id"] and
-                           (old["status"] == new["status"] or new["status"] in ss.TRANSITIONS.get(old["status"], set())),
-                           "Invalid child task transition")
-                if old["status"] not in {"NOT_STARTED", "RUNNING"}:
-                    ss.require(old == new, "Terminal or inherited task changed")
-                for key in ("inheritance", "generated_prompt", "decision"):
-                    if old[key] is not None:
-                        ss.require(old[key] == new[key], "Recorded child evidence changed")
+            _check_persistence_event(previous, state, directory)
             updated = deepcopy(state)
             updated["revision"] += 1
             updated["updated_at"] = ss.now()
-            validate(updated)
+            validate_revision(updated)
             _replace_checkpoint(self.path, ss.encode(updated))
             return updated
 

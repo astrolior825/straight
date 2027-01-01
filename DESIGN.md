@@ -520,3 +520,42 @@ the existing flock and persistence operations. They do not protect against
 arbitrary filesystem edits or malicious Python callers. Production V2 claims,
 binding issuance, recovery eligibility, grandchildren and resumed execution
 remain deferred.
+
+## Deterministic V2 persistence transitions (CR-05B-2B-3B-2A)
+
+`child_state_store.validate_revision(state) -> int` validates the V2 schema
+and exact revision for the persisted frontier. It returns the expected revision
+or raises `StateError`. Inherited tasks do not consume revisions. This check
+does not authenticate evidence or establish recovery eligibility.
+
+Initialization creates revision 1. Each subsequent successful save performs
+one event and increments the revision once. The caller supplies the current
+revision and unchanged timestamps. The store updates the revision and timestamp.
+
+| Event | Required changes |
+|---|---|
+| Start | First NOT_STARTED task becomes RUNNING, with a durable generated-prompt reference and no decision. Set current_task_id. |
+| Record decision | RUNNING task gains its first durable decision and evidence references. No other state changes. |
+| Verify | RUNNING becomes VERIFIED after a separately saved successful decision. Update last_verified_head and last_git to the verified HEAD. |
+| Stop task | RUNNING becomes STOPPED, INTERRUPTED or UNKNOWN. A decision may be absent or may already record a non-proceeding outcome. |
+| End batch | ACTIVE becomes COMPLETE after all tasks are verified, or STOPPED/INTERRUPTED with stop information at a task boundary or matching stopped frontier. A stop may record the last observed Git state. |
+
+No-op saves, repeated decisions, combined events and other field changes are
+rejected. A stopped task may briefly coexist with an ACTIVE batch until the
+separate batch-ending save. UNKNOWN ends the batch as STOPPED. A successful
+decision must be verified before normal completion. Unresolved outcomes remain
+blocked for recovery review.
+
+Let N count only newly VERIFIED tasks and B = 1 + 3N. An unstarted frontier
+or an active batch with all tasks verified has revision B. A RUNNING frontier
+has B + 1 before its decision and B + 2 after it. A stopped, interrupted or
+unknown task has B + 2 without a decision and B + 3 with a non-proceeding
+decision. The separate terminal batch save adds 1. A batch ending at an
+unstarted boundary or after all verified tasks has B + 1.
+
+The existing schema remains V2. Older checkpoints saved under the permissive
+contract may fail exact validation and cannot be updated through `ChildStore`.
+No migration or rewrite is performed. An old checkpoint matching the count
+alone does not prove its historical transitions. Read-only lineage verification
+and future recovery assessment must independently verify evidence. Production V2
+claim issuance, binding and resumed execution remain disabled.

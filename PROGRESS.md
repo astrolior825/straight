@@ -132,3 +132,12 @@
 - The final full suite passed 200 tests with `PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0 python3 -m unittest discover -s tests -v` (193 existing and 7 new). The run took 330.014 seconds. Four targeted tests also passed after strengthening synthetic control and process contention assertions.
 - Disposable fixtures covered record resolution, lock ownership and contention, claim/binding protection and preservation of existing bytes. No real Codex CLI or resumed execution was invoked.
 - V2 claim issuance, binding issuance, recovery eligibility and grandchild initialization remain disabled. Commit and push await separate Main PM approval.
+
+## CR-05B-2B-3B-2A — Deterministic V2 checkpoint persistence
+
+- Baseline: main at `bc8a1f5c0b0b28085f71d71ec4da99c95a3004b3`. Local and remote HEAD matched before implementation.
+- Restricted V2 saves to separate start, decision, verification, task-stop and batch-end events. No-op, repeated, combined and stale saves are rejected.
+- Added `child_state_store.validate_revision(state)` to validate exact revision counts, excluding inherited tasks. Existing V2 checkpoints are never migrated automatically.
+- The focused child-store tests passed 33 tests, followed by one additional passing boundary and legacy-revision test. The complete suite passed 206 tests with `PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0 python3 -m unittest discover -s tests -v` in 344.587 seconds.
+- Disposable fixtures covered multiple verified tasks, interruption and failure sequences, immutable controls, persistence failure and V1 regression. No real Codex CLI was invoked.
+- Revision consistency alone cannot establish historical evidence or recovery safety. V2 recovery eligibility remains unimplemented. Commit and push await separate Main PM approval.

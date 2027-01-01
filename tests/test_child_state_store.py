@@ -40,6 +40,13 @@ class ChildStateTests(unittest.TestCase):
     def initialize(self, parent, context, bound):
         return child.initialize_child(context, parent, bound, original_manifest=self.manifest)
 
+    def start_candidate(self, store, state, lock, index=0):
+        task_id = state["task_order"][index]
+        candidate = child.transition(state, task_id, "RUNNING")
+        candidate["tasks"][index]["generated_prompt"] = store.evidence(
+            f"prompt-{index}.json", {"fixture": task_id}, lock=lock)
+        return candidate
+
     def test_initial_empty_prefix_and_identity(self):
         with self.ready() as (parent, ctx, bound):
             path, state = self.initialize(parent, ctx, bound)
@@ -48,6 +55,7 @@ class ChildStateTests(unittest.TestCase):
             self.assertEqual(state["execution_id"], bound["child_execution_id"])
             self.assertEqual(state["schema_version"], 2)
             self.assertEqual(state["revision"], 1)
+            self.assertEqual(child.validate_revision(state), 1)
             self.assertEqual(state["status"], "ACTIVE")
             self.assertEqual(state["resume_head"], bound["expected_recovery_head"])
             self.assertEqual(state["last_verified_head"], state["resume_head"])
@@ -77,6 +85,7 @@ class ChildStateTests(unittest.TestCase):
                 source_checkpoint=ss.ref(parent), source_task_id="T-01",
                 verified_decision=first["decision"]["evidence"], verified_final_head=state["resume_head"]))
             self.assertEqual(state["tasks"][1]["status"], "NOT_STARTED")
+            self.assertEqual(child.validate_revision(state), 1)
             for p, raw in files.items():
                 self.assertEqual(p.read_bytes(), raw)
             self.assertEqual(child.load(path), state)
@@ -139,14 +148,18 @@ class ChildStateTests(unittest.TestCase):
             with self.assertRaises(ss.StateError):
                 store.save(running, lock=ctx.lock)
             decision_ref = store.evidence("decision.json", {"fixture": 2}, lock=ctx.lock)
-            verified = child.transition(saved, "T-01", "VERIFIED")
-            verified["tasks"][0]["decision"] = dict(implementation_verified=True, can_proceed=True,
+            decided = deepcopy(saved)
+            decided["tasks"][0]["decision"] = dict(implementation_verified=True, can_proceed=True,
                 stop_reasons=[], evidence=decision_ref, evidence_files=[decision_ref],
                 final_head=state["resume_head"])
+            decided = store.save(decided, lock=ctx.lock)
+            self.assertEqual(child.validate_revision(decided), 3)
+            verified = child.transition(decided, "T-01", "VERIFIED")
             saved = store.save(verified, lock=ctx.lock)
+            self.assertEqual(child.validate_revision(saved), 4)
             successor = child.transition(saved, "T-02", "RUNNING")
             successor["tasks"][1]["generated_prompt"] = store.evidence("prompt2.json", {}, lock=ctx.lock)
-            self.assertEqual(store.save(successor, lock=ctx.lock)["revision"], 4)
+            self.assertEqual(store.save(successor, lock=ctx.lock)["revision"], 5)
             with self.assertRaises(ss.StateError):
                 store.save(dict(state, revision=4, current_task_id="T-02"), lock=ctx.lock)
 
@@ -158,12 +171,126 @@ class ChildStateTests(unittest.TestCase):
             running["tasks"][0]["generated_prompt"] = store.evidence("prompt.json", {}, lock=ctx.lock)
             running = store.save(running, lock=ctx.lock)
             stopped = child.transition(running, "T-01", "STOPPED")
+            stopped = store.save(stopped, lock=ctx.lock)
+            self.assertEqual(child.validate_revision(stopped), 3)
             stopped.update(status="STOPPED", stop_phase="test", stop_reasons=["fixture"])
             stopped = store.save(stopped, lock=ctx.lock)
+            self.assertEqual(child.validate_revision(stopped), 4)
             with self.assertRaises(ss.StateError):
                 store.save(stopped, lock=ctx.lock)
             with self.assertRaises(ss.StateError):
                 store.evidence("late.json", {}, lock=ctx.lock)
+
+    def test_exact_revision_and_separate_events(self):
+        with self.ready(between=True) as (parent, ctx, bound):
+            path, state = self.initialize(parent, ctx, bound)
+            store = child.ChildStore(path)
+            self.assertEqual(child.validate_revision(state), 1)
+            for revision in (0, 2, 10):
+                with self.assertRaises(ss.StateError):
+                    child.validate_revision(dict(state, revision=revision))
+            for candidate in (state, dict(state, updated_at=ss.now())):
+                with self.assertRaises(ss.StateError):
+                    store.save(candidate, lock=ctx.lock)
+            started = self.start_candidate(store, state, ctx.lock, index=1)
+            bad = deepcopy(started)
+            bad["model"] = "changed"
+            with self.assertRaises(ss.StateError):
+                store.save(bad, lock=ctx.lock)
+            started = store.save(started, lock=ctx.lock)
+            self.assertEqual(child.validate_revision(started), 2)
+            ref = store.evidence("decision.json", {}, lock=ctx.lock)
+            decision = dict(implementation_verified=True, can_proceed=True, stop_reasons=[],
+                            evidence=ref, evidence_files=[ref], final_head=state["resume_head"])
+            skipped = child.transition(started, "T-02", "VERIFIED")
+            skipped["tasks"][1]["decision"] = decision
+            with self.assertRaises(ss.StateError):
+                store.save(skipped, lock=ctx.lock)
+            decided = deepcopy(started)
+            decided["tasks"][1]["decision"] = decision
+            decided = store.save(decided, lock=ctx.lock)
+            self.assertEqual(child.validate_revision(decided), 3)
+            with self.assertRaises(ss.StateError):
+                store.save(decided, lock=ctx.lock)
+            with self.assertRaises(ss.StateError):
+                store.save(started, lock=ctx.lock)
+            verified = store.save(child.transition(decided, "T-02", "VERIFIED"), lock=ctx.lock)
+            self.assertEqual(child.validate_revision(verified), 4)
+            complete = store.save(dict(verified, status="COMPLETE"), lock=ctx.lock)
+            self.assertEqual(child.validate_revision(complete), 5)
+            with self.assertRaises(ss.StateError):
+                child.validate_revision(dict(complete, revision=4))
+            with self.assertRaises(ss.StateError):
+                store.save(complete, lock=ctx.lock)
+
+    def test_multiple_local_verified_tasks(self):
+        with self.ready() as (parent, ctx, bound):
+            path, state = self.initialize(parent, ctx, bound)
+            store = child.ChildStore(path)
+            for index, task_id in enumerate(state["task_order"]):
+                state = store.save(self.start_candidate(store, state, ctx.lock, index), lock=ctx.lock)
+                ref = store.evidence(f"decision-{index}.json", {}, lock=ctx.lock)
+                state["tasks"][index]["decision"] = dict(implementation_verified=True, can_proceed=True,
+                    stop_reasons=[], evidence=ref, evidence_files=[ref], final_head=state["last_verified_head"])
+                state = store.save(state, lock=ctx.lock)
+                state = store.save(child.transition(state, task_id, "VERIFIED"), lock=ctx.lock)
+                self.assertEqual(child.validate_revision(state), 1 + 3 * (index + 1))
+            state = store.save(dict(state, status="COMPLETE"), lock=ctx.lock)
+            self.assertEqual(child.validate_revision(state), 8)
+
+    def check_interruption_sequence(self, task_status, batch_status, record_decision):
+        with self.ready() as (parent, ctx, bound):
+            path, state = self.initialize(parent, ctx, bound)
+            store = child.ChildStore(path)
+            running = store.save(self.start_candidate(store, state, ctx.lock), lock=ctx.lock)
+            if record_decision:
+                ref = store.evidence("failed-decision.json", {}, lock=ctx.lock)
+                running["tasks"][0]["decision"] = dict(implementation_verified=False, can_proceed=False,
+                    stop_reasons=["fixture"], evidence=ref, evidence_files=[ref], final_head=None)
+                running = store.save(running, lock=ctx.lock)
+            stopped = child.transition(running, "T-01", task_status)
+            with self.assertRaises(ss.StateError):
+                store.save(dict(stopped, status=batch_status, stop_phase="test",
+                                stop_reasons=["fixture"]), lock=ctx.lock)
+            stopped = store.save(stopped, lock=ctx.lock)
+            self.assertEqual(child.validate_revision(stopped), 3 + int(record_decision))
+            wrong = "STOPPED" if batch_status == "INTERRUPTED" else "INTERRUPTED"
+            with self.assertRaises(ss.StateError):
+                store.save(dict(stopped, status=wrong, stop_phase="test",
+                                stop_reasons=["fixture"]), lock=ctx.lock)
+            terminal = store.save(dict(stopped, status=batch_status, stop_phase="test",
+                                       stop_reasons=["fixture"]), lock=ctx.lock)
+            self.assertEqual(child.validate_revision(terminal), 4 + int(record_decision))
+            with self.assertRaises(ss.StateError):
+                child.validate_revision(dict(terminal, revision=terminal["revision"] + 1))
+
+    def test_interrupted_without_decision(self):
+        self.check_interruption_sequence("INTERRUPTED", "INTERRUPTED", False)
+
+    def test_stopped_with_decision(self):
+        self.check_interruption_sequence("STOPPED", "STOPPED", True)
+
+    def test_unknown_without_decision(self):
+        self.check_interruption_sequence("UNKNOWN", "STOPPED", False)
+
+    def test_boundary_stop_and_legacy_revision_rejection(self):
+        with self.ready() as (parent, ctx, bound):
+            path, state = self.initialize(parent, ctx, bound)
+            store = child.ChildStore(path)
+            candidate = self.start_candidate(store, state, ctx.lock)
+            original = path.read_bytes()
+            path.write_bytes(ss.encode(dict(state, revision=2)))
+            try:
+                with self.assertRaises(ss.StateError):
+                    store.save(dict(candidate, revision=2), lock=ctx.lock)
+                self.assertEqual(child.load(path)["revision"], 2)
+            finally:
+                path.write_bytes(original)
+            stopped = store.save(dict(state, status="STOPPED", stop_phase="preflight",
+                                      stop_reasons=["fixture"]), lock=ctx.lock)
+            self.assertEqual(child.validate_revision(stopped), 2)
+            with self.assertRaises(ss.StateError):
+                child.validate_revision(dict(stopped, revision=3))
 
     def test_cannot_skip_predecessor_or_change_identity(self):
         with self.ready() as (parent, ctx, bound):
@@ -292,13 +419,14 @@ class ChildStateTests(unittest.TestCase):
             path, state = self.initialize(parent, ctx, bound)
             store = child.ChildStore(path)
             before = path.read_bytes()
+            candidate = self.start_candidate(store, state, ctx.lock)
             with patch("child_state_store.os.replace", side_effect=OSError("fixture failure")):
                 with self.assertRaises(ss.StateError):
-                    store.save(state, lock=ctx.lock)
+                    store.save(candidate, lock=ctx.lock)
             self.assertEqual(path.read_bytes(), before)
             self.assertTrue((path.parent / ".child-update-pending").exists())
             with self.assertRaises(ss.StateError):
-                store.save(state, lock=ctx.lock)
+                store.save(candidate, lock=ctx.lock)
 
     def test_exclusive_evidence_and_parent_controls(self):
         with self.ready() as (parent, ctx, bound):
@@ -402,6 +530,7 @@ class ChildStateTests(unittest.TestCase):
             path, state = self.initialize(parent, ctx, bound)
             store = child.ChildStore(path)
             store.evidence("historical.json", {"fixture": 1}, lock=ctx.lock)
+            candidate = self.start_candidate(store, state, ctx.lock)
             before = path.read_bytes()
             historical = (path.parent / "historical.json").read_bytes()
             # Synthetic control records exercise sealing without issuing a V2 claim.
@@ -413,7 +542,7 @@ class ChildStateTests(unittest.TestCase):
                 try:
                     with self.subTest(name=name):
                         with self.assertRaises(ss.StateError):
-                            store.save(state, lock=ctx.lock)
+                            store.save(candidate, lock=ctx.lock)
                         with self.assertRaises(ss.StateError):
                             store.evidence("new.json", {}, lock=ctx.lock)
                         with self.assertRaises(ss.StateError):
@@ -428,6 +557,7 @@ class ChildStateTests(unittest.TestCase):
     def test_published_synthetic_claim_seals_active_child(self):
         with self.ready() as (parent, ctx, bound):
             path, state = self.initialize(parent, ctx, bound)
+            candidate = self.start_candidate(child.ChildStore(path), state, ctx.lock)
             # A valid synthetic claim is written only to the isolated fixture.
             c = dict(schema_version=1, claim_id=str(uuid.uuid4()), parent_execution_id=state["execution_id"],
                      parent_checkpoint_revision=state["revision"], parent_checkpoint_sha256=ss.ref(path)["sha256"],
@@ -441,7 +571,7 @@ class ChildStateTests(unittest.TestCase):
             control.write_bytes(ss.encode(c))
             control.chmod(0o600)
             with self.assertRaises(ss.StateError):
-                child.ChildStore(path).save(state, lock=ctx.lock)
+                child.ChildStore(path).save(candidate, lock=ctx.lock)
             with self.assertRaises(ss.StateError):
                 child.ChildStore(path).evidence("new.json", {}, lock=ctx.lock)
             b = dict(schema_version=1, binding_id=str(uuid.uuid4()),
@@ -460,13 +590,14 @@ class ChildStateTests(unittest.TestCase):
             binding_path.chmod(0o600)
             control.unlink()
             with self.assertRaises(ss.StateError):
-                child.ChildStore(path).save(state, lock=ctx.lock)
+                child.ChildStore(path).save(candidate, lock=ctx.lock)
             with self.assertRaises(ss.StateError):
                 child.ChildStore(path).evidence("new.json", {}, lock=ctx.lock)
 
     def test_record_lock_process_contention(self):
         with self.ready() as (parent, ctx, bound):
             path, state = self.initialize(parent, ctx, bound)
+            candidate = self.start_candidate(child.ChildStore(path), state, ctx.lock)
             code = ("import fcntl,os,sys; fd=os.open(sys.argv[1],os.O_RDONLY); "
                     "fcntl.flock(fd,fcntl.LOCK_EX); print('locked',flush=True); sys.stdin.readline()")
             proc = subprocess.Popen([sys.executable, "-c", code, str(path.parent)], stdin=subprocess.PIPE,
@@ -474,12 +605,12 @@ class ChildStateTests(unittest.TestCase):
             try:
                 self.assertEqual(proc.stdout.readline().strip(), "locked")
                 with self.assertRaises(ss.StateError):
-                    child.ChildStore(path).save(state, lock=ctx.lock)
+                    child.ChildStore(path).save(candidate, lock=ctx.lock)
                 with self.assertRaises(ss.StateError):
                     child.ChildStore(path).evidence("new.json", {}, lock=ctx.lock)
                 proc.communicate("\n", timeout=10)
                 self.assertEqual(proc.returncode, 0)
-                self.assertEqual(child.ChildStore(path).save(state, lock=ctx.lock)["revision"], 2)
+                self.assertEqual(child.ChildStore(path).save(candidate, lock=ctx.lock)["revision"], 2)
             finally:
                 if proc.poll() is None:
                     proc.kill()
