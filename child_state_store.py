@@ -289,6 +289,121 @@ def load(path):
         raise ss.StateError(f"Invalid child checkpoint: {exc}") from exc
 
 
+def resolve_parent(checkpoint, *, lock):
+    """Read a canonical V1/V2 checkpoint under an existing repository lock."""
+    try:
+        path = recovery.regular(checkpoint, private=True)
+        ss.require(path.name == "checkpoint.json" and path.stat().st_nlink == 1,
+                   "Invalid parent checkpoint")
+        directory, version = rc._execution_directory(path)
+        ss.require(ss.resolve_execution_record(directory) == directory and path.parent == directory,
+                   "Noncanonical parent execution")
+        raw = path.read_bytes()
+        state = contracts.parse_json(raw.decode("utf-8"))
+        (ss.validate if version == 1 else validate_revision)(state)
+        ss.require_repository_lock(lock, state["repository"]["common_dir"])
+        return {"path": path, "state": state, "reference": {"path": str(path), "sha256": ss.digest(raw)}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise ss.StateError(f"Invalid parent resolution: {exc}") from exc
+
+
+def _resolved_ancestry(checkpoint, *, original_manifest, lock):
+    import lineage_verifier as lineage
+
+    parent = resolve_parent(checkpoint, lock=lock)
+    state = parent["state"]
+    if state["schema_version"] == 1:
+        ancestry = [{"execution_id": state["execution_id"], "checkpoint": str(parent["path"]),
+                     "sha256": parent["reference"]["sha256"], "schema_version": 1}]
+        history = None
+    else:
+        history = lineage.verify_lineage(parent["path"], original_manifest=original_manifest, lock=lock)
+        ss.require(history["status"] == "VERIFIED", f"Parent lineage blocked: {history['blocking_reasons']}")
+        ancestry = history["ancestry"]
+        for entry in ancestry:
+            raw = recovery.regular(entry["checkpoint"], private=True).read_bytes()
+            ss.require(ss.digest(raw) == entry["sha256"], "Ancestor checkpoint changed")
+            if entry["schema_version"] == 2:
+                validate_revision(contracts.parse_json(raw.decode("utf-8")))
+        ss.require(ancestry[-1]["sha256"] == parent["reference"]["sha256"], "Parent changed")
+    ss.require(ss.ref(parent["path"]) == parent["reference"], "Parent changed")
+    return parent, ancestry, history
+
+
+def resolve_approved_inputs(checkpoint, *, original_manifest, lock):
+    """Resolve approved references from the verified V1 root without writing files."""
+    parent, ancestry, _ = _resolved_ancestry(checkpoint, original_manifest=original_manifest, lock=lock)
+    root_path = Path(ancestry[0]["checkpoint"])
+    root = ss.load(root_path)
+    ss.require(ss.digest(root_path.read_bytes()) == ancestry[0]["sha256"], "Root checkpoint changed")
+    recovery.inputs(root, root_path.parent, original_manifest)
+    meta = recovery.read_json(recovery.regular(root_path.parent / "approved-inputs.json", within=root_path.parent))
+    result = {"original_manifest": ss.ref(original_manifest), "manifest": deepcopy(root["manifest"]),
+              "original_prompts": [{"task_id": p["task_id"], "reference": ss.ref(path)}
+                                   for p, path in zip(root["prompts"], meta["prompt_references"])],
+              "prompts": deepcopy(root["prompts"]), "task_order": deepcopy(root["task_order"]),
+              "initial_head": root["initial_head"], "model": root["model"],
+              "reasoning_effort": root["reasoning_effort"]}
+    ss.require(result["original_manifest"]["sha256"] == root["manifest"]["sha256"]
+               and all(p["reference"]["sha256"] == archived["reference"]["sha256"]
+                       for p, archived in zip(result["original_prompts"], root["prompts"])),
+               "Approved inputs changed during resolution")
+    ss.require(ss.ref(parent["path"]) == parent["reference"], "Parent changed")
+    return result
+
+
+def resolve_inherited_prefix(checkpoint, *, original_manifest, lock):
+    """Return prospective inherited task records with their actual evidence origins."""
+    parent, ancestry, history = _resolved_ancestry(checkpoint, original_manifest=original_manifest, lock=lock)
+    state = parent["state"]
+    if history is None:
+        assessment = recovery._assess_v1(parent["path"], original_manifest=original_manifest, lock=lock)
+        ss.require(assessment["classification"] == "ELIGIBLE", "V1 parent evidence is not eligible")
+        prefix = assessment["verified_completed_prefix"]
+    else:
+        prefix = history["verified_completed_prefix"]
+    ss.require(prefix == state["task_order"][:len(prefix)], "Noncontiguous completed prefix")
+    origins = {}
+    if history is not None:
+        for item in history["inherited_task_sources"]:
+            if item["execution_id"] == state["execution_id"]:
+                origins[item["task_id"]] = (item["source_execution_id"], item["source_checkpoint"])
+        for item in history["newly_verified_tasks"]:
+            if item["execution_id"] == state["execution_id"]:
+                origins[item["task_id"]] = (state["execution_id"], parent["reference"])
+    result = []
+    for index, task_id in enumerate(prefix):
+        task = state["tasks"][index]
+        ss.require(task["task_id"] == task_id and task["status"] in {"VERIFIED", "INHERITED"},
+                   "Unverified task in completed prefix")
+        if task["status"] == "INHERITED":
+            source_id, source_ref = origins[task_id]
+            ss.require(task["inheritance"]["source_execution_id"] == source_id
+                       and task["inheritance"]["source_checkpoint"] == source_ref, "Inherited source mismatch")
+        else:
+            source_id, source_ref = state["execution_id"], parent["reference"]
+        ss.require(any(a["execution_id"] == source_id and a["checkpoint"] == source_ref["path"]
+                       and a["sha256"] == source_ref["sha256"] for a in ancestry), "Unrelated evidence source")
+        item = deepcopy(task)
+        item["status"] = "INHERITED"
+        item["inheritance"] = dict(source_execution_id=source_id, source_checkpoint=deepcopy(source_ref),
+            source_task_id=task_id, verified_decision=deepcopy(task["decision"]["evidence"]),
+            verified_final_head=task["decision"]["final_head"])
+        result.append(item)
+    ss.require(ss.ref(parent["path"]) == parent["reference"], "Parent changed")
+    return result
+
+
+def check_child_generation(checkpoint, *, original_manifest, lock):
+    """Return the prospective generation count or reject the existing lineage limit."""
+    import lineage_verifier as lineage
+
+    _, ancestry, _ = _resolved_ancestry(checkpoint, original_manifest=original_manifest, lock=lock)
+    count = len(ancestry) + 1
+    ss.require(count <= lineage.MAX_GENERATIONS, "Prospective child exceeds lineage generation limit")
+    return count
+
+
 def _verify_storage(path, state, lock):
     lineage = state["lineage"]
     parent_path = Path(lineage["parent_checkpoint"]["path"])

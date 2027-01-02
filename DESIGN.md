@@ -617,3 +617,28 @@ The binding reserves an internally generated child UUID beside the immediate
 parent. No descendant directory, checkpoint or execution is created. Claimed
 parent storage remains sealed. These guarantees assume cooperating processes
 and the existing trusted local filesystem and Git evidence model.
+
+## Read-only parent and inheritance resolution (CR-05B-2B-3B-4B-1)
+
+`child_state_store.resolve_parent(checkpoint, *, lock)` validates the canonical
+V1 or V2 record and requires the caller's existing repository lock. It returns
+the path, validated state and checkpoint reference. V2 revisions are checked.
+The helpers do not acquire record locks or publish files. Callers must retain
+the repository lock and recheck snapshots before any future write.
+
+`resolve_approved_inputs(checkpoint, *, original_manifest, lock)` resolves the
+verified V1 root and checks the original inputs against its archive using
+`recovery_verifier.inputs`. The returned references retain the original and
+archived inputs, task order, initial HEAD, model and reasoning effort.
+
+`resolve_inherited_prefix(checkpoint, *, original_manifest, lock)` derives
+prospective inherited task records. V2 uses verified lineage to retain the
+actual evidence-producing checkpoint across generations. V1 uses the existing
+recovery assessment to verify its completed prefix. Immediate parent identity
+remains separate from each task's evidence origin.
+
+`check_child_generation(checkpoint, *, original_manifest, lock)` counts the
+prospective child against `lineage_verifier.MAX_GENERATIONS`, including the
+V1 root. These helpers grant no authorization and do not enable V2-parent
+initialization or change checkpoint persistence. They rely on the existing
+cooperative lock and trusted local evidence model.

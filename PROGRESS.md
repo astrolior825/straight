@@ -167,3 +167,12 @@
 - Final focused claim and binding tests passed 42 tests in 130.251 seconds.
 - An earlier focused run exposed a compatibility issue with the V1 claim check's call signature. The call was corrected and the regression and full suite passed. No real Codex CLI or resumed execution was invoked.
 - Commit and push await separate Main PM approval.
+
+## CR-05B-2B-3B-4B-1 — Shared parent and inheritance resolution
+
+- Baseline: main at `31b0d1caeada1608a7557921d595d4439b92827a`.
+- Added read-only canonical parent, original approved input, inherited prefix and prospective generation resolution. Existing lineage verification supplies actual V2 evidence origins.
+- The caller retains the existing repository lock. No initialization, persistence, claim or binding behavior was enabled or changed.
+- Six focused tests passed on disposable repositories. The final full unittest suite passed 236 tests in 494.688 seconds with `PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0 python3 -m unittest discover -s tests -v`.
+- Focused coverage includes V1/V2 paths, invalid revisions and locks, modified inputs, mixed provenance, tampering and the prospective depth limit. No real Codex CLI was invoked.
+- V2-parent initialization and multigeneration persistence remain disabled. Commit and push await separate Main PM approval.
