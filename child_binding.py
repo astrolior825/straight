@@ -54,14 +54,18 @@ def validate_binding(binding):
 def bind_child(context, checkpoint):
     """Reserve one internally generated child identity for a live consumed claim.
 
-    The only namespace is the canonical parent directory. The returned record
-    reserves an identity and does not establish a child checkpoint.
+    The only namespace is the canonical V1 or V2 parent directory. The
+    returned record reserves an identity and does not establish a checkpoint.
     """
     try:
         directory, _, _ = rc.validate_active_claim(context, checkpoint)
         with ss.parent_record_lock(directory, lock=context.lock) as root:
             require(root == directory, "Parent record root changed")
             directory, claim, claim_digest = rc.validate_active_claim(context, checkpoint)
+            require(claim["parent_execution_id"] == context.assessment["original_execution_id"]
+                    and claim["parent_checkpoint_revision"] == context.assessment["checkpoint_revision"]
+                    and claim["parent_checkpoint_sha256"] == context.assessment["checkpoint_sha256"],
+                    "Binding parent differs from the active assessment")
             path = directory / "child-binding.json"
             require(not os.path.lexists(path) and not any(directory.glob(".child-binding-*")),
                     "Existing or incomplete child binding; Main PM review required")

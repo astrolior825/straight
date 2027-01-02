@@ -248,17 +248,19 @@ if mode.startswith("early_"):
             store.save(dict(state, status="COMPLETE"), lock=lock)
         self.classify(path, "ALREADY_COMPLETE")
 
-    def test_v2_claim_and_binding_remain_disabled(self):
+    def test_v2_claim_blocks_further_eligibility(self):
         _, path = self.make_child()
         result = self.classify(path, "ELIGIBLE")
-        with patch("resume_claim._publish_exclusive", side_effect=AssertionError("must not publish")):
-            with self.assertRaises(ValueError):
-                with claims.claim_resume(self.auth(result), path, original_manifest=self.manifest):
-                    self.fail("V2 claim must not be issued")
-            with self.assertRaises(ValueError):
-                binding.bind_child(object(), path)
-        self.assertFalse((path.parent / "resume-claim.json").exists())
-        self.assertFalse((path.parent / "child-binding.json").exists())
+        with (
+            patch("child_state_store.initialize_child", side_effect=AssertionError("no initialization")),
+            patch("runner.run_task", side_effect=AssertionError("no execution")),
+        ):
+            with claims.claim_resume(self.auth(result), path, original_manifest=self.manifest) as ctx:
+                binding.bind_child(ctx, path)
+                self.assertNotEqual(recovery._assess_recovery(
+                    path, original_manifest=self.manifest, lock=ctx.lock)["classification"], "ELIGIBLE")
+            self.classify(path, "PM_REVIEW_REQUIRED")
+        self.assertFalse((path.parent / "children").exists())
 
 
 if __name__ == "__main__":

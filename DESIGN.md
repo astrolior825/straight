@@ -596,3 +596,24 @@ Assessment must select the next unstarted task at the parent's verified HEAD.
 Lineage verification still rejects a V1 checkpoint as a V2 lineage input.
 The test checks checkpoint and evidence bytes, Git index and execution trace
 remain unchanged during assessment, and prevents execution or publication.
+
+## V2 resume claim and child binding (CR-05B-2B-3B-3)
+
+`resume_claim.claim_resume` accepts canonical V1 and V2 checkpoints. Both
+use the existing version 1 claim schema and the same eight-field authorization.
+The claim identifies the immediate execution, its revision and byte digest.
+Eligibility is reassessed under the repository lock and exact record lock before
+exclusive publication. Existing controls, staging or a V2 child namespace
+block issuance. An uncertain publication is left for Main PM review.
+
+`validate_active_claim` requires the original live context and owned repository
+lock. For V2 it verifies the durable claim, checkpoint, recursive lineage,
+approved inputs, frontier evidence and live Git state against the retained
+assessment snapshot. This path does not make the claimed record eligible for
+a second claim. A valid existing binding is checked against the claim, and
+`child_binding.bind_child` permits only one exclusive binding attempt.
+
+The binding reserves an internally generated child UUID beside the immediate
+parent. No descendant directory, checkpoint or execution is created. Claimed
+parent storage remains sealed. These guarantees assume cooperating processes
+and the existing trusted local filesystem and Git evidence model.

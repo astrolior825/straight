@@ -616,16 +616,16 @@ class ChildStateTests(unittest.TestCase):
                     proc.kill()
                     proc.wait()
 
-    def test_v2_issuance_remains_disabled(self):
+    def test_v2_binding_reserves_identity_without_initialization(self):
         with self.ready() as (parent, ctx, bound):
             path, state = self.initialize(parent, ctx, bound)
-            with self.assertRaises(ValueError):
-                with self.claim(path, {}):
-                    self.fail("V2 claim must not be issued")
-            with self.assertRaises(ValueError):
-                binding.bind_child(ctx, path)
-            self.assertFalse((path.parent / "resume-claim.json").exists())
-            self.assertFalse((path.parent / "child-binding.json").exists())
+        assessment = self.assess(path)
+        self.assertEqual(assessment["classification"], "ELIGIBLE", assessment["blocking_reasons"])
+        with patch("child_state_store.initialize_child", side_effect=AssertionError("no initialization")):
+            with self.claim(path, self.auth(assessment)) as ctx:
+                bound = binding.bind_child(ctx, path)
+                self.assertEqual(bound["parent_execution_id"], state["execution_id"])
+        self.assertFalse((path.parent / "children").exists())
 
 
 if __name__ == "__main__":

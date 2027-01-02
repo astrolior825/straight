@@ -156,3 +156,14 @@
 - Updated the obsolete lineage test expectation to ELIGIBLE. The test retains V1 separation and evidence checks, and now checks the assessment's read-only behavior and prevents execution, verification commands, claim publication, binding and initialization.
 - Focused lineage and recovery tests passed 65 tests. The complete suite passed 220 tests in 413.536 seconds with no failures, errors or skips.
 - No production implementation changes were made for R1. Commit and push await separate approval.
+
+## CR-05B-2B-3B-3 — V2 resume claim and child binding
+
+- Baseline: main at `34391510e5da469c6189122dfa65a13ac3da5052`. Local and remote HEAD matched before implementation.
+- Extended the existing claim schema to canonical V2 parents. Issuance reassesses eligibility under the repository and exact record locks.
+- Active V2 claims are revalidated against the retained context, durable controls, recursive lineage, approved inputs and live Git state. The ordinary eligibility assessment continues to reject claimed records.
+- Child binding reserves an exclusive UUID for the immediate parent. No descendant checkpoint or execution is created. Uncertain publication and existing controls require review.
+- The final complete suite passed 230 tests with `PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0 python3 -m unittest discover -s tests -v` in 480.252 seconds. Disposable fixtures cover concurrent claims, failed synchronization, recursive ancestry and immutable claimed records.
+- Final focused claim and binding tests passed 42 tests in 130.251 seconds.
+- An earlier focused run exposed a compatibility issue with the V1 claim check's call signature. The call was corrected and the regression and full suite passed. No real Codex CLI or resumed execution was invoked.
+- Commit and push await separate Main PM approval.
