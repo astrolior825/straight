@@ -332,8 +332,20 @@ def assess_recovery(checkpoint, *, original_manifest):
 
 
 def _assess_recovery(checkpoint, *, original_manifest, lock=None):
-    """Assess with an owned lock, or acquire one for a read-only assessment."""
-    result = {
+    """Dispatch by schema. Internal V1 callers may supply their owned lock."""
+    try:
+        path = regular(checkpoint, private=True, classification="INVALID_STATE")
+        value = contracts.parse_json(path.read_text(encoding="utf-8"))
+        version = value.get("schema_version") if type(value) is dict else None
+    except (OSError, ValueError, TypeError):
+        version = None
+    if type(version) is int and version == 2:
+        return _assess_v2(checkpoint, original_manifest=original_manifest, lock=lock)
+    return _assess_v1(checkpoint, original_manifest=original_manifest, lock=lock)
+
+
+def _empty_assessment():
+    return {
         "original_execution_id": None, "batch_id": None, "checkpoint_revision": None,
         "checkpoint_sha256": None, "classification": "INVALID_STATE",
         "verified_completed_prefix": [], "candidate_resume_task_id": None,
@@ -341,6 +353,11 @@ def _assess_recovery(checkpoint, *, original_manifest, lock=None):
         "observed_git": None, "evidence_verification": [], "blocking_reasons": [],
         "explicit_authorization_required": True, "approved_manifest_digest": None,
     }
+
+
+def _assess_v1(checkpoint, *, original_manifest, lock=None):
+    """Assess with an owned lock, or acquire one for a read-only assessment."""
+    result = _empty_assessment()
     checking_task = None
     try:
         with guarded("INVALID_STATE", "Invalid checkpoint"):
@@ -481,6 +498,161 @@ def _assess_recovery(checkpoint, *, original_manifest, lock=None):
         if checking_task is not None:
             result["evidence_verification"].append({"task_id": checking_task, "evidence_valid": False,
                                                     "task_verified": False})
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, subprocess.SubprocessError) as exc:
+        result["blocking_reasons"].append(f"Assessment failed: {type(exc).__name__}")
+    return result
+
+
+def _observe_v2_repository(state):
+    """Inspect the live repository without refreshing its index."""
+    from execution_verifier import _plain
+    root = state["repository"]["root"]
+    require_local_git(root)
+    current = git_verifier.inspect_git(root)
+    need(not current.errors and current.common_dir is not None, "REPOSITORY_MISMATCH",
+         "Git inspection failed")
+    observed = _plain(current)
+    need(repo_identity(observed, state), "REPOSITORY_MISMATCH", "Repository identity or origin changed")
+    return observed
+
+
+def _assess_v2(checkpoint, *, original_manifest, lock=None):
+    """Assess a V2 frontier using independently verified history and live Git state."""
+    # These modules import this module for the existing evidence helpers.
+    import child_state_store as child
+    import lineage_verifier as lineage
+
+    result = _empty_assessment()
+    try:
+        with guarded("INVALID_STATE", "Invalid V2 checkpoint"):
+            checkpoint = regular(checkpoint, private=True, classification="INVALID_STATE")
+            directory = regular(checkpoint.parent, directory=True, private=True, classification="INVALID_STATE")
+            need(checkpoint.name == "checkpoint.json" and ss.resolve_execution_record(directory) == directory
+                 and checkpoint.stat().st_nlink == 1, "INVALID_STATE", "Noncanonical V2 checkpoint")
+            raw = checkpoint.read_bytes()
+            state = contracts.parse_json(raw.decode("utf-8"))
+            try:
+                child.validate_revision(state)
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                raise Block("INVALID_STATE", f"Invalid V2 schema or revision: {exc}") from exc
+            result.update(original_execution_id=state["execution_id"], batch_id=state["batch_id"],
+                          checkpoint_revision=state["revision"], checkpoint_sha256=ss.digest(raw),
+                          expected_recovery_head=state["last_verified_head"],
+                          approved_manifest_digest=state["manifest"]["sha256"],
+                          remaining_task_order=state["task_order"].copy())
+        with guarded("REPOSITORY_MISMATCH", "Repository inspection failed"):
+            observed = _observe_v2_repository(state)
+            result["observed_git"] = ss.git_record(observed)
+        with ExitStack() as stack:
+            try:
+                if lock is None:
+                    lock = stack.enter_context(ss.repository_lock(observed["common_dir"]))
+                ss.require_repository_lock(lock, observed["common_dir"])
+            except (OSError, ValueError) as exc:
+                raise Block("ACTIVE_EXECUTION", "Repository lock unavailable or not owned") from exc
+            with guarded("INVALID_STATE", "Checkpoint changed during assessment"):
+                need(regular(checkpoint, private=True, classification="INVALID_STATE").read_bytes() == raw,
+                     "INVALID_STATE", "Checkpoint changed during assessment")
+                ss.resolve_execution_record(directory)
+            with guarded("PM_REVIEW_REQUIRED", "Execution already claimed or has unresolved controls"):
+                ss.require_unclaimed(directory)
+            with guarded("REPOSITORY_MISMATCH", "Repository changed during assessment"):
+                observed = _observe_v2_repository(state)
+                ss.require_repository_lock(lock, observed["common_dir"])
+                result["observed_git"] = ss.git_record(observed)
+
+            history = lineage.verify_lineage(checkpoint, original_manifest=original_manifest, lock=lock)
+            if history["status"] != "VERIFIED":
+                kind = history["classification"]
+                classification = {
+                    "INVALID_STATE": "INVALID_STATE", "INVALID_PATH": "INVALID_STATE",
+                    "INPUT_MISMATCH": "INPUT_MISMATCH", "REPOSITORY_MISMATCH": "REPOSITORY_MISMATCH",
+                    "LOCK_UNAVAILABLE": "ACTIVE_EXECUTION",
+                }.get(kind, "EVIDENCE_MISMATCH")
+                raise Block(classification, f"Lineage blocked ({kind}): {history['blocking_reasons']}")
+            with guarded("INVALID_STATE", "Invalid ancestor checkpoint revision"):
+                for entry in history["ancestry"]:
+                    path = regular(entry["checkpoint"], private=True, classification="INVALID_STATE")
+                    ancestor_raw = path.read_bytes()
+                    need(ss.digest(ancestor_raw) == entry["sha256"], "INVALID_STATE",
+                         "Ancestor checkpoint changed during assessment")
+                    if entry["schema_version"] == 2:
+                        try:
+                            child.validate_revision(contracts.parse_json(ancestor_raw.decode("utf-8")))
+                        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                            raise Block("INVALID_STATE", f"Invalid ancestor V2 revision: {exc}") from exc
+            root_path = Path(history["ancestry"][0]["checkpoint"])
+            with guarded("INPUT_MISMATCH", "Invalid approved inputs"):
+                root = ss.load(root_path)
+                batch, prompts = inputs(root, root_path.parent, original_manifest)
+            order = state["task_order"]
+            prefix = [t["task_id"] for t in state["tasks"] if t["status"] in {"INHERITED", "VERIFIED"}]
+            need(prefix == order[:len(prefix)] == history["verified_completed_prefix"]
+                 and history["current_execution_id"] == state["execution_id"]
+                 and history["last_verified_head"] == state["last_verified_head"],
+                 "EVIDENCE_MISMATCH", "Verified prefix or execution identity differs")
+            result["verified_completed_prefix"] = prefix
+            result["remaining_task_order"] = order[len(prefix):]
+            result["evidence_verification"] = [
+                {"task_id": item["task_id"], "task_verified": True, "evidence_valid": True}
+                for item in history["evidence_verification"]
+                if item["execution_id"] == state["execution_id"]
+            ]
+            if state["status"] == "COMPLETE":
+                raise Block("ALREADY_COMPLETE", "Batch has already completed")
+            need(clean(observed) and observed["branch"] == state["expected_branch"]
+                 and observed["head"] == state["last_verified_head"],
+                 "REPOSITORY_MISMATCH", "Repository branch, HEAD or cleanliness mismatch")
+            remaining = result["remaining_task_order"]
+            need(remaining, "UNSUPPORTED_RECOVERY", "No unstarted successor remains")
+            frontier = state["tasks"][len(prefix)]
+            status = frontier["status"]
+            if status in {"RUNNING", "UNKNOWN"}:
+                raise Block("UNKNOWN_TASK_OUTCOME", "A task has an unresolved execution outcome")
+            if status != "NOT_STARTED":
+                need(status in {"STOPPED", "INTERRUPTED"} and frontier["decision"] is not None,
+                     "PM_REVIEW_REQUIRED", "Frontier lacks a supported pre-turn interruption")
+                with guarded("EVIDENCE_MISMATCH", "Interruption evidence is invalid"):
+                    index = len(prefix)
+                    generated = checked_ref(frontier["generated_prompt"], directory,
+                                            directory / "prompts" / f"{index+1:04d}.md")
+                    previous = (read_json(checked_ref(state["tasks"][index-1]["decision"]["evidence"],
+                                                      root_path.parent)) if index else None)
+                    handoff = (task_context.build_predecessor_handoff(batch, order[index-1], previous)
+                               if index else None)
+                    need(generated.read_bytes() == task_context.format_prompt(prompts[index], handoff).encode(),
+                         "EVIDENCE_MISMATCH", "Generated prompt differs from approved handoff")
+                    decision, meta, inventory = inventory_for(frontier, directory, index + 1)
+                    check_git_history(decision, state, batch["tasks"][index], state["last_verified_head"])
+                    check_cli(meta, batch, batch["tasks"][index], inventory)
+                    need(recoverable_before_turn(decision, meta, inventory), "PM_REVIEW_REQUIRED",
+                         "Attempt lacks proof of a supported pre-turn failure")
+                    inspected = execution_verifier.inspect_execution(
+                        meta, batch, frontier["task_id"], frozenset(batch["tasks"][index]["required_mcp"]))
+                    need(inspected["result"] == decision["reported_result"]
+                         and inspected["failures"] == decision["execution_failures"]
+                         and inspected["warnings"] == decision["execution_warnings"]
+                         and decision["stop_reasons"] == [
+                             "Execution evidence: " + f["kind"] for f in inspected["failures"]],
+                         "EVIDENCE_MISMATCH", "Interruption gate findings disagree")
+                result["evidence_verification"].append(
+                    {"task_id": frontier["task_id"], "evidence_valid": True, "task_verified": False})
+
+            # Recheck live state and checkpoint before returning an eligible result.
+            with guarded("INVALID_STATE", "Checkpoint changed during assessment"):
+                need(regular(checkpoint, private=True, classification="INVALID_STATE").read_bytes() == raw,
+                     "INVALID_STATE", "Checkpoint changed during assessment")
+                ss.require_unclaimed(directory)
+            with guarded("REPOSITORY_MISMATCH", "Repository changed during assessment"):
+                final = _observe_v2_repository(state)
+                ss.require_repository_lock(lock, final["common_dir"])
+                need(final == observed and clean(final) and final["branch"] == state["expected_branch"]
+                     and final["head"] == state["last_verified_head"],
+                     "REPOSITORY_MISMATCH", "Repository changed during assessment")
+            result.update(classification="ELIGIBLE", candidate_resume_task_id=remaining[0])
+    except Block as exc:
+        result["classification"] = exc.classification
+        result["blocking_reasons"].append(str(exc))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, subprocess.SubprocessError) as exc:
         result["blocking_reasons"].append(f"Assessment failed: {type(exc).__name__}")
     return result

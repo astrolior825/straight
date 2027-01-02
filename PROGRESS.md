@@ -141,3 +141,18 @@
 - The focused child-store tests passed 33 tests, followed by one additional passing boundary and legacy-revision test. The complete suite passed 206 tests with `PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0 python3 -m unittest discover -s tests -v` in 344.587 seconds.
 - Disposable fixtures covered multiple verified tasks, interruption and failure sequences, immutable controls, persistence failure and V1 regression. No real Codex CLI was invoked.
 - Revision consistency alone cannot establish historical evidence or recovery safety. V2 recovery eligibility remains unimplemented. Commit and push await separate Main PM approval.
+
+## CR-05B-2B-3B-2B — Read-only V2 recovery eligibility
+
+- Baseline: main at `b50c59ca089a2a3bc1b82640ecfda9077f687b0f`. Local and remote HEAD matched before implementation.
+- Added schema-aware assessment, reusing V2 revision and recursive lineage validation under the repository lock. V1 assessment and authorization remain available.
+- Focused recovery tests passed 47 tests, and two additional targeted checks passed. The full suite ran 220 tests in 431.207 seconds with one failure.
+- The failure is `tests/test_lineage_verifier.py:328`. Its previous assertion requires a valid V2 checkpoint to remain ineligible, conflicting with this task's approved eligibility behavior. That test file is outside the authorized change scope and was left unchanged.
+- Main PM approval is needed to update the obsolete assertion and rerun the complete suite. Publication remains blocked. No real Codex CLI, V2 claim issuance or resumed execution was invoked.
+
+## CR-05B-2B-3B-2B-R1 — Legacy lineage test contract alignment
+
+- Confirmed the existing fixture is eligible with T-01 inherited, T-02 unstarted and the recovery HEAD equal to the parent verified HEAD and current Git HEAD.
+- Updated the obsolete lineage test expectation to ELIGIBLE. The test retains V1 separation and evidence checks, and now checks the assessment's read-only behavior and prevents execution, verification commands, claim publication, binding and initialization.
+- Focused lineage and recovery tests passed 65 tests. The complete suite passed 220 tests in 413.536 seconds with no failures, errors or skips.
+- No production implementation changes were made for R1. Commit and push await separate approval.

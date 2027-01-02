@@ -559,3 +559,40 @@ No migration or rewrite is performed. An old checkpoint matching the count
 alone does not prove its historical transitions. Read-only lineage verification
 and future recovery assessment must independently verify evidence. Production V2
 claim issuance, binding and resumed execution remain disabled.
+
+## Read-only V2 recovery eligibility (CR-05B-2B-3B-2B)
+
+`assess_recovery(checkpoint, *, original_manifest)` dispatches by the
+checkpoint schema. V1 retains its existing assessment and classifications.
+V2 checks the canonical record and calls `child_state_store.validate_revision`
+for the current checkpoint and each V2 ancestor. It reuses
+`lineage_verifier.verify_lineage` with the owned repository lock to validate
+the complete historical chain, original inputs, inherited source evidence,
+newly verified task evidence and verified HEAD continuity.
+
+The completed prefix consists of contiguous INHERITED and VERIFIED tasks.
+The next task is the immediate frontier. RUNNING and UNKNOWN block assessment.
+A NOT_STARTED frontier can be eligible after all checks pass. STOPPED and
+INTERRUPTED frontiers require the same strict pre-turn evidence as V1, including
+matching usage-limit, authentication or network events and stderr, unchanged
+clean Git state, no result and no verification commands. An existing claim,
+binding or unresolved staging in the current record blocks eligibility.
+
+The repository lock is acquired once or a valid supplied capability is reused.
+Under that lock the assessment checks checkpoint bytes, lineage, original
+inputs, repository identity and origin, branch, HEAD, cleanliness and unfinished
+Git operations. It rechecks the checkpoint and live Git state before returning
+ELIGIBLE. Historical lineage alone does not grant current eligibility.
+
+The existing eight-field authorization is checked against a fresh assessment.
+For V2, `original_execution_id` is the immediate checkpoint's execution ID.
+Authorization validation is read-only. No V2 claim, binding, descendant or
+execution is created. The local filesystem and recorded evidence remain trusted
+within the existing limitations of advisory locks and checksums.
+
+The lineage regression fixture also checks the recovery contract. Its V1
+parent has one verified task and its unclaimed V2 child inherits that task.
+Assessment must select the next unstarted task at the parent's verified HEAD.
+Lineage verification still rejects a V1 checkpoint as a V2 lineage input.
+The test checks checkpoint and evidence bytes, Git index and execution trace
+remain unchanged during assessment, and prevents execution or publication.

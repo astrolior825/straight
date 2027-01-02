@@ -318,14 +318,41 @@ class LineageTests(unittest.TestCase):
         root, path = self.make_child(between=True)
         before = {p: p.read_bytes() for p in root.parent.rglob("*") if p.is_file()}
         index = (self.root / ".git/index").read_bytes()
-        with patch("runner.run_task", side_effect=AssertionError("execution")), patch(
-                "execution_verifier.verify_task", side_effect=AssertionError("commands")):
-            self.good(path)
+        trace = self.trace()
+        parent, current = ss.load(root), child.load(path)
+        head = self.git("rev-parse", "HEAD").strip()
+        with (
+            patch("runner.run_task", side_effect=AssertionError("execution")),
+            patch("sequence_runner.run_batch", side_effect=AssertionError("batch execution")),
+            patch("execution_verifier.verify_task", side_effect=AssertionError("execution")),
+            patch("execution_verifier._command", side_effect=AssertionError("verification command")),
+            patch("resume_claim.claim_resume", side_effect=AssertionError("claim")),
+            patch("resume_claim._publish_exclusive", side_effect=AssertionError("publication")),
+            patch("child_binding.bind_child", side_effect=AssertionError("binding")),
+            patch("child_state_store.initialize_child", side_effect=AssertionError("initialization")),
+        ):
+            history = self.good(path)
+            result = self.assess(path)
+        self.assertEqual(result["classification"], "ELIGIBLE", result["blocking_reasons"])
+        self.assertEqual(result["original_execution_id"], current["execution_id"])
+        self.assertEqual(result["verified_completed_prefix"], ["T-01"])
+        self.assertEqual(result["verified_completed_prefix"], history["verified_completed_prefix"])
+        self.assertEqual(current["tasks"][0]["status"], "INHERITED")
+        self.assertEqual(parent["tasks"][0]["status"], "VERIFIED")
+        self.assertEqual(result["candidate_resume_task_id"], "T-02")
+        self.assertEqual(result["candidate_resume_task_id"], current["task_order"][1])
+        self.assertEqual(current["tasks"][1]["status"], "NOT_STARTED")
+        self.assertEqual(result["expected_recovery_head"], parent["last_verified_head"])
+        self.assertEqual(result["expected_recovery_head"], current["resume_head"])
+        self.assertEqual(result["expected_recovery_head"], head)
         self.assertEqual(index, (self.root / ".git/index").read_bytes())
+        self.assertEqual(trace, self.trace())
+        self.assertEqual(before, {p: p.read_bytes() for p in root.parent.rglob("*") if p.is_file()})
         for file, raw in before.items():
             self.assertEqual(file.read_bytes(), raw)
+        self.assertFalse((path.parent / "resume-claim.json").exists())
+        self.assertFalse((path.parent / "child-binding.json").exists())
         self.blocked(root, "INVALID_STATE")
-        self.assertNotEqual(self.assess(path)["classification"], "ELIGIBLE")
 
     def test_unrelated_source_and_reference_traversal(self):
         _, _, path = self.synthetic_grandchild()
